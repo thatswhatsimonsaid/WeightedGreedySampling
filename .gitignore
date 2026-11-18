@@ -64,3 +64,6 @@ results_grfp_controls/baseline_traces/*/aggregated/
 # tracked. D1_raw is written on the cluster (Cluster/8_RunD1.sbatch).
 Results/diagnostics_v3/D1_raw/
 Results/diagnostics_v3/ORACLE_raw/
+
+# Level-reward per-run pickles; STEP1_ORACLE.md beside them stays tracked.
+Results/level_reward/raw/

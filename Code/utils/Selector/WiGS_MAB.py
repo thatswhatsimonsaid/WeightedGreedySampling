@@ -21,6 +21,7 @@ class WiGS_MAB_Selector:
         reward_history (list): Every reward computed so far, across all arms.
         state_history (list): One dict per `select` call with the bandit's state.
         reward_source (str): "cv" or "test_oracle"; read by the learning loop.
+        reward_form (str): "drop", "level", "level_bc" or "drop_rem".
     """
 
     ### Initialize ###
@@ -29,6 +30,9 @@ class WiGS_MAB_Selector:
                  mab_c: float = 2.0,
                  reward_scaling: str = "none",
                  reward_source: str = "cv",
+                 reward_form: str = "drop",
+                 reward_baseline=None,
+                 total_rounds: int = None,
                  **kwargs):
         
         """
@@ -53,6 +57,20 @@ class WiGS_MAB_Selector:
                 diagnostic using information no real method has; it is only
                 supported by the GRFP control loop, and its outputs are marked
                 ORACLE.
+            reward_form (str, optional): How the reward is formed from the
+                error e_t observed at round t (the `current_rmse` passed in).
+                "drop" (default): e_{t-1} - e_t.
+                "level": -e_t, the error level, whose sum over a run is the
+                    (negative) area; uncorrected for error falling over time.
+                "level_bc": -(e_t - b(t)), with b(t) a round-matched baseline.
+                "drop_rem": (T - t) * ((e_{t-1} - e_t) - (b(t-1) - b(t))),
+                    the drop weighted by the rounds it stays in the area, less
+                    the baseline's; same total as level_bc up to a constant.
+            reward_baseline (array-like, optional): b(t) per round, required by
+                "level_bc" and "drop_rem". Built from other runs on the same
+                dataset, so those two forms are diagnostics, not methods.
+            total_rounds (int, optional): T, the number of error evaluations in
+                a run (curve length); required by "drop_rem".
             **kwargs: Accepts and ignores additional keyword arguments for consistency.
         """
 
@@ -65,6 +83,15 @@ class WiGS_MAB_Selector:
         if reward_source not in ("cv", "test_oracle"):
             raise ValueError(f"reward_source must be 'cv' or 'test_oracle', got {reward_source!r}")
         self.reward_source = reward_source
+        if reward_form not in ("drop", "level", "level_bc", "drop_rem"):
+            raise ValueError(f"reward_form must be drop, level, level_bc or drop_rem, got {reward_form!r}")
+        if reward_form in ("level_bc", "drop_rem") and reward_baseline is None:
+            raise ValueError(f"reward_form={reward_form!r} needs reward_baseline")
+        if reward_form == "drop_rem" and total_rounds is None:
+            raise ValueError("reward_form='drop_rem' needs total_rounds")
+        self.reward_form = reward_form
+        self.reward_baseline = None if reward_baseline is None else np.asarray(reward_baseline, dtype=float)
+        self.total_rounds = total_rounds
         
         # MAB state variables
         self.arm_counts = np.zeros(len(self.arms))
@@ -75,6 +102,18 @@ class WiGS_MAB_Selector:
         self.reward_history = []
         self.state_history = []
         
+    ### Reward from the error observed this round ###
+    def _form_reward(self, current_rmse):
+        if self.reward_form == "drop":
+            return self.last_rmse - current_rmse
+        t, b = self.iteration, self.reward_baseline
+        if self.reward_form == "level":
+            return -current_rmse
+        if self.reward_form == "level_bc":
+            return -(current_rmse - b[t])
+        remaining = self.total_rounds - t
+        return remaining * ((self.last_rmse - current_rmse) - (b[t - 1] - b[t]))
+
     ### Select Observation ###
     def select(self,
                df_Candidate: pd.DataFrame, 
@@ -109,7 +148,7 @@ class WiGS_MAB_Selector:
             # already been counted, so that arm's value is averaged over a count
             # that includes the unrewarded pull.
             if not (np.isnan(current_rmse) or np.isnan(self.last_rmse)):
-                reward = self.last_rmse - current_rmse
+                reward = self._form_reward(current_rmse)
                 self.reward_history.append(reward)
 
                 last_arm_idx = self.last_arm_pulled
