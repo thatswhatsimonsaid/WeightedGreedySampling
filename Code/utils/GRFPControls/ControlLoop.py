@@ -201,6 +201,19 @@ def RunControlIteration(DataFileInput,
     # Diagnostic only: reward from the held-out test RMSE instead of CV.
     oracle_reward = getattr(selector_model, "reward_source", "cv") == "test_oracle"
 
+    def same_state_eval_for(df_Train, df_Candidate):
+        """ORACLE: test RMSE after adding each candidate, with its pool label, to the labelled set."""
+        def evaluate(index_labels):
+            rmse = []
+            for idx in index_labels:
+                X_df, y_series = get_features_and_target(
+                    df=pd.concat([df_Train, df_Candidate.loc[[idx]]]), target_column_name="Y")
+                m = ModelClass(**model_init_args)
+                m.fit(X_train_df=X_df, y_train_series=y_series)
+                rmse.append(ControlTestSetError(InputModel=m, df_Test=df_Test)["RMSE"])
+            return rmse
+        return evaluate
+
     ### Logs ###
     # Both metrics are recorded every round. They cost one extra predict each
     # and are not comparable, so computing both once avoids a second full sweep
@@ -269,10 +282,14 @@ def RunControlIteration(DataFileInput,
             break
 
         ## 6. Sampling ##
+        select_kwargs = {}
+        if getattr(selector_model, "needs_same_state_eval", False):
+            select_kwargs["same_state_eval"] = same_state_eval_for(df_Train, df_Candidate)
         SelectorFuncOutput = selector_model.select(df_Candidate=df_Candidate,
                                                    df_Train=df_Train,
                                                    Model=predictor_model,
-                                                   current_rmse=current_cv_rmse)
+                                                   current_rmse=current_cv_rmse,
+                                                   **select_kwargs)
 
         ## 7. Query ##
         QueryObservationIndex = SelectorFuncOutput["IndexRecommendation"]
@@ -303,6 +320,11 @@ def RunControlIteration(DataFileInput,
         ## 10. Next round ##
         i += 1
 
+    ### Credits still pending at the end (multi-step reward only; no choice depends on them) ###
+    finalize = getattr(selector_model, "finalize", None)
+    if callable(finalize):
+        finalize(current_cv_rmse)
+
     ### Derive the realized reward for every logged round ###
     # WiGS_MAB_Selector keeps its reward internally and does not return it, and
     # the brief forbids editing that file. The reward it uses is exactly
@@ -327,4 +349,5 @@ def RunControlIteration(DataFileInput,
         "n_initial_train": len(InitialTrainIndices),
         "n_rounds": len(Curves['test']["RMSE"]),
         "SelectorStateHistory": getattr(selector_model, "state_history", None),
+        "SelectorFinalCredits": getattr(selector_model, "final_credits", None),
     }

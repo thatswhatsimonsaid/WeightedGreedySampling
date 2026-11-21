@@ -4,6 +4,43 @@ import pandas as pd
 from scipy.spatial.distance import cdist
 from utils.Auxiliary.DataFrameUtils import get_features_and_target
 
+### Reward forms ###
+# Credited at the next call to the arm pulled at the previous one, from the error passed in.
+_PREVIOUS_PULL_FORMS = ("drop", "level", "level_bc", "drop_rem")
+_VAR_FORMS = ("var_collapse", "var_collapse_bc", "var_collapse_ss")
+_SAME_STATE_FORMS = ("same_state_oracle", "same_state_oracle_raw")
+# Every arm is credited every round; counts are rewards received, equal across arms.
+_FULL_INFO_FORMS = ("var_collapse_ss",) + _SAME_STATE_FORMS
+REWARD_FORMS = _PREVIOUS_PULL_FORMS + _VAR_FORMS + _SAME_STATE_FORMS + ("multistep",)
+
+
+def variance_drops(X_labeled, X_pool, cand_ilocs, lam):
+    """
+    Drop in the summed ridge predictive variance over the pool from labelling each candidate.
+
+    v(x) = x^T (X^T X + lam I)^{-1} x, as in RidgeRegressionPredictor.predict_with_std
+    (no intercept term). For candidate q = X_pool[i] the drop summed over the pool
+    less q is, by Sherman-Morrison,
+        sum_{x in pool, x != q} (x^T A^{-1} q)^2 / (1 + q^T A^{-1} q),
+    with A = X_labeled^T X_labeled + lam I.
+
+    Args:
+        X_labeled (np.ndarray): Labelled design, n_labeled x d.
+        X_pool (np.ndarray): Unlabelled pool, n_pool x d.
+        cand_ilocs (list): Row positions in X_pool of the candidates.
+        lam (float): Ridge penalty.
+
+    Returns:
+        np.ndarray: One drop per candidate.
+    """
+    X_labeled = np.asarray(X_labeled, dtype=float)
+    X_pool = np.asarray(X_pool, dtype=float)
+    A = X_labeled.T @ X_labeled + lam * np.eye(X_labeled.shape[1])
+    Z = X_pool @ np.linalg.solve(A, X_pool[cand_ilocs].T)
+    self_term = Z[cand_ilocs, np.arange(len(cand_ilocs))]
+    return ((Z ** 2).sum(axis=0) - self_term ** 2) / (1.0 + self_term)
+
+
 class WiGS_MAB_Selector:
     """
     Implements a WiGS selector using a Multi-Armed Bandit (MAB) for weight selection. 🤖
@@ -21,7 +58,11 @@ class WiGS_MAB_Selector:
         reward_history (list): Every reward computed so far, across all arms.
         state_history (list): One dict per `select` call with the bandit's state.
         reward_source (str): "cv" or "test_oracle"; read by the learning loop.
-        reward_form (str): "drop", "level", "level_bc" or "drop_rem".
+        reward_form (str): One of REWARD_FORMS.
+        credit_counts (np.ndarray): Rewards received per arm (all forms but the
+            previous-pull ones, which average over `arm_counts`).
+        needs_same_state_eval (bool): The learning loop must pass `same_state_eval`.
+        final_credits (list): Multi-step credits resolved by `finalize`.
     """
 
     ### Initialize ###
@@ -33,6 +74,7 @@ class WiGS_MAB_Selector:
                  reward_form: str = "drop",
                  reward_baseline=None,
                  total_rounds: int = None,
+                 credit_horizon: int = 1,
                  **kwargs):
         
         """
@@ -66,11 +108,44 @@ class WiGS_MAB_Selector:
                 "drop_rem": (T - t) * ((e_{t-1} - e_t) - (b(t-1) - b(t))),
                     the drop weighted by the rounds it stays in the area, less
                     the baseline's; same total as level_bc up to a constant.
+                The forms below ignore `current_rmse` unless stated.
+                "var_collapse": label-free. The drop in the ridge predictive
+                    variance summed over the pool (less the queried point) from
+                    labelling the pulled arm's candidate (`variance_drops`, with
+                    the learner's own penalty), credited to that arm at once.
+                "var_collapse_bc": the same less b(t), the mean variance drop at
+                    round t of the random-arm runs (`reward_baseline`).
+                "var_collapse_ss": full information. Every arm gets its own
+                    candidate's variance drop less the mean over the arms, all
+                    from the same labelled set.
+                "same_state_oracle": ORACLE, full information. The learning loop
+                    refits the learner on the labelled set plus each arm's
+                    candidate (with its pool label) and returns the held-out
+                    test RMSE e^(k); with d_k = e_{t-1} - e^(k), arm k gets
+                    (T - t) * (d_k - mean_j d_j). Needs reward_source="test_oracle".
+                "same_state_oracle_raw": as above, with
+                    (T - t) * (d_k - (b(t-1) - b(t))) instead of the centring.
+                "multistep": the arm pulled at round t gets
+                    (T - t) * ((e_{t-1} - e_{t+k-1}) - (b(t-1) - b(t+k-1))),
+                    k = `credit_horizon`, credited at round t + k - 1; credits
+                    still pending when the run ends are resolved by `finalize`
+                    with the last error. k = 1 is "drop_rem".
+                Full-information forms choose the arm from earlier rounds'
+                rewards, then credit every arm from the same state, so a round's
+                rewards are used from the next round on, as in the bandit forms.
+                Their UCB mean and bonus use the rewards received (equal across
+                arms), so after the opening pull of each arm the choice is the
+                argmax of the means. "multistep" averages over the credits
+                received and keeps the pull count in the bonus.
             reward_baseline (array-like, optional): b(t) per round, required by
-                "level_bc" and "drop_rem". Built from other runs on the same
-                dataset, so those two forms are diagnostics, not methods.
+                "level_bc", "drop_rem", "same_state_oracle_raw" and "multistep"
+                (mean error curve) and by "var_collapse_bc" (mean variance drop
+                per round). Built from other runs on the same dataset, so the
+                forms using it are diagnostics, not methods.
             total_rounds (int, optional): T, the number of error evaluations in
-                a run (curve length); required by "drop_rem".
+                a run (curve length); required by "drop_rem", the same-state
+                forms and "multistep".
+            credit_horizon (int, optional): k for "multistep".
             **kwargs: Accepts and ignores additional keyword arguments for consistency.
         """
 
@@ -83,15 +158,22 @@ class WiGS_MAB_Selector:
         if reward_source not in ("cv", "test_oracle"):
             raise ValueError(f"reward_source must be 'cv' or 'test_oracle', got {reward_source!r}")
         self.reward_source = reward_source
-        if reward_form not in ("drop", "level", "level_bc", "drop_rem"):
-            raise ValueError(f"reward_form must be drop, level, level_bc or drop_rem, got {reward_form!r}")
-        if reward_form in ("level_bc", "drop_rem") and reward_baseline is None:
+        if reward_form not in REWARD_FORMS:
+            raise ValueError(f"reward_form must be one of {REWARD_FORMS}, got {reward_form!r}")
+        if reward_form in ("level_bc", "drop_rem", "var_collapse_bc", "same_state_oracle_raw",
+                           "multistep") and reward_baseline is None:
             raise ValueError(f"reward_form={reward_form!r} needs reward_baseline")
-        if reward_form == "drop_rem" and total_rounds is None:
-            raise ValueError("reward_form='drop_rem' needs total_rounds")
+        if reward_form in ("drop_rem", "multistep") + _SAME_STATE_FORMS and total_rounds is None:
+            raise ValueError(f"reward_form={reward_form!r} needs total_rounds")
+        if reward_form in _SAME_STATE_FORMS and reward_source != "test_oracle":
+            raise ValueError(f"reward_form={reward_form!r} needs reward_source='test_oracle'")
+        if int(credit_horizon) < 1:
+            raise ValueError(f"credit_horizon must be >= 1, got {credit_horizon!r}")
         self.reward_form = reward_form
         self.reward_baseline = None if reward_baseline is None else np.asarray(reward_baseline, dtype=float)
         self.total_rounds = total_rounds
+        self.credit_horizon = int(credit_horizon)
+        self.needs_same_state_eval = reward_form in _SAME_STATE_FORMS
         
         # MAB state variables
         self.arm_counts = np.zeros(len(self.arms))
@@ -101,7 +183,47 @@ class WiGS_MAB_Selector:
         self.last_rmse = None
         self.reward_history = []
         self.state_history = []
-        
+        self.credit_counts = np.zeros(len(self.arms))
+        self.rmse_history = []
+        self.pull_history = []
+        self.final_credits = []
+        self._rewards_this_round = np.full(len(self.arms), np.nan)
+
+    ### Running-mean update for one reward (all forms but the previous-pull ones) ###
+    def _credit(self, arm, reward):
+        self.credit_counts[arm] += 1
+        self.reward_history.append(reward)
+        old_value = self.arm_values[arm]
+        self.arm_values[arm] = old_value + (reward - old_value) / self.credit_counts[arm]
+        self._rewards_this_round[arm] = reward
+        return reward
+
+    ### Multi-step credit: the pull at round p, by the error drop from p to i ###
+    def _resolve(self, p, i):
+        e_p, e_i = self.rmse_history[p], self.rmse_history[i]
+        if np.isnan(e_p) or np.isnan(e_i):
+            return np.nan
+        b = self.reward_baseline
+        remaining = self.total_rounds - (p + 1)
+        return self._credit(self.pull_history[p], remaining * ((e_p - e_i) - (b[p] - b[i])))
+
+    ### Resolve the multi-step credits still pending when the run ends ###
+    def finalize(self, final_rmse):
+        """
+        Called by the learning loop once, after the last query, with the final error.
+
+        For "multistep" the pulls whose k-round window runs past the end are
+        credited with the drop to the final error (k truncated). It changes
+        no choice; the credits are kept in `final_credits`. A no-op otherwise.
+        """
+        if self.reward_form != "multistep":
+            return
+        self.rmse_history.append(final_rmse)
+        i = self.iteration
+        for p in range(max(0, i - self.credit_horizon), i):
+            reward = self._resolve(p, i)
+            self.final_credits.append({"pull_round": p, "arm": int(self.pull_history[p]), "reward": reward})
+
     ### Reward from the error observed this round ###
     def _form_reward(self, current_rmse):
         if self.reward_form == "drop":
@@ -118,8 +240,9 @@ class WiGS_MAB_Selector:
     def select(self,
                df_Candidate: pd.DataFrame, 
                Model=None, 
-               df_Train: pd.DataFrame = None,  
-               current_rmse: float = None) -> dict:
+               df_Train: pd.DataFrame = None,
+               current_rmse: float = None,
+               same_state_eval=None) -> dict:
         """
         Selects a point by first choosing a weight `w_x` via the MAB algorithm.
 
@@ -132,6 +255,9 @@ class WiGS_MAB_Selector:
                 NaN means no reward is available this round (the CV RMSE was
                 undefined and the loop did not substitute a fallback); the arm
                 values are then left unchanged.
+            same_state_eval (callable, optional): Same-state forms only. Maps a
+                list of candidate index labels to the held-out test RMSE after
+                adding each candidate, with its label, to the labelled set.
 
         Returns:
             dict: A dictionary containing the recommended point's index, in the
@@ -141,7 +267,16 @@ class WiGS_MAB_Selector:
         
         ### Update values based on the reward from the last iteration ####
         reward = np.nan
-        if self.last_arm_pulled is not None and self.last_rmse is not None:
+        self._rewards_this_round = np.full(len(self.arms), np.nan)
+        if self.reward_form == "multistep":
+            if current_rmse is None:
+                raise ValueError("MAB strategy requires 'current_rmse' to be passed.")
+            self.rmse_history.append(current_rmse)
+            p = self.iteration - self.credit_horizon
+            if p >= 0:
+                reward = self._resolve(p, self.iteration)
+        elif (self.reward_form in _PREVIOUS_PULL_FORMS
+              and self.last_arm_pulled is not None and self.last_rmse is not None):
             if current_rmse is None:
                 raise ValueError("MAB strategy requires 'current_rmse' to be passed.")
             # A NaN on either side means no reward this round. The pull has
@@ -178,7 +313,8 @@ class WiGS_MAB_Selector:
         if self.iteration < len(self.arms):
             arm_to_pull = self.iteration
         else:
-            safe_arm_counts = self.arm_counts + epsilon
+            counts = self.credit_counts if self.reward_form in _FULL_INFO_FORMS else self.arm_counts
+            safe_arm_counts = counts + epsilon
             if self.reward_scaling == "std" and len(self.reward_history) >= 3:
                 sigma_hat = float(np.std(self.reward_history))
                 exploration_bonus = sigma_hat * np.sqrt(2 * np.log(self.iteration) / safe_arm_counts)
@@ -202,9 +338,47 @@ class WiGS_MAB_Selector:
             final_scores = score_matrix.min(axis=1)
             candidate_ilocs.append(np.argmax(final_scores))
         best_candidate_iloc = candidate_ilocs[arm_to_pull]
+        if self.reward_form == "multistep":
+            self.pull_history.append(arm_to_pull)
+
+        ## Rewards formed at this round's state ##
+        extra = {}
+        if self.reward_form in _VAR_FORMS:
+            lam = getattr(Model, "regularization", None)
+            if lam is None:
+                raise ValueError("variance rewards need a ridge learner exposing `regularization`")
+            drops = variance_drops(X_Train.values, X_Candidate.values, candidate_ilocs, lam)
+            if self.reward_form == "var_collapse_ss":
+                for k, r in enumerate(drops - drops.mean()):
+                    self._credit(k, r)
+            else:
+                r = drops[arm_to_pull]
+                if self.reward_form == "var_collapse_bc":
+                    r = r - self.reward_baseline[self.iteration]
+                self._credit(arm_to_pull, r)
+            extra["var_drop_by_arm"] = drops
+        elif self.reward_form in _SAME_STATE_FORMS:
+            if same_state_eval is None:
+                raise ValueError(f"reward_form={self.reward_form!r} needs `same_state_eval` from the learning loop")
+            e_next = np.asarray(same_state_eval([df_Candidate.index[i] for i in candidate_ilocs]), dtype=float)
+            d = current_rmse - e_next
+            t = self.iteration + 1
+            remaining = self.total_rounds - t
+            if self.reward_form == "same_state_oracle":
+                rewards = remaining * (d - d.mean())
+            else:
+                b = self.reward_baseline
+                rewards = remaining * (d - (b[t - 1] - b[t]))
+            for k, r in enumerate(rewards):
+                self._credit(k, r)
+            extra.update(same_state_rmse_by_arm=e_next, same_state_d=d)
+        elif self.reward_form == "multistep":
+            extra["credited_round"] = self.iteration - self.credit_horizon
+        if self.reward_form in _VAR_FORMS + _SAME_STATE_FORMS:
+            reward = self._rewards_this_round[arm_to_pull]
 
         ## Log state ##
-        self.state_history.append({
+        state = {
             "iteration": self.iteration,
             "arm_pulled": int(arm_to_pull),
             "w_x": w_x,
@@ -216,7 +390,15 @@ class WiGS_MAB_Selector:
             "bonus": np.asarray(exploration_bonus, dtype=float).copy(),
             "sigma_hat": sigma_hat,
             "candidates_by_arm": [df_Candidate.index[i] for i in candidate_ilocs],
-        })
+        }
+        if self.reward_form not in _PREVIOUS_PULL_FORMS:
+            state.update({
+                "rewards_by_arm": self._rewards_this_round.copy(),
+                "credit_counts": self.credit_counts.copy(),
+                "candidates_distinct": len(set(candidate_ilocs)) == len(self.arms),
+                **extra,
+            })
+        self.state_history.append(state)
         self.iteration += 1
 
         IndexRecommendation = df_Candidate.iloc[[best_candidate_iloc]].index[0]

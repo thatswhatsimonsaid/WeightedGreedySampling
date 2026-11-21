@@ -67,3 +67,8 @@ Results/diagnostics_v3/ORACLE_raw/
 
 # Level-reward per-run pickles; STEP1_ORACLE.md beside them stays tracked.
 Results/level_reward/raw/
+
+# Reward-test per-run pickles and cached baselines; the SMOKE_/SUMMARY_ tables
+# beside them stay tracked.
+Results/reward_tests/raw/
+Results/reward_tests/baselines/
