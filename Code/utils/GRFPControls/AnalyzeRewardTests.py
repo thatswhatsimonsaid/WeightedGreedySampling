@@ -44,6 +44,7 @@ from utils.GRFPControls import RunLevelReward as L
 from utils.GRFPControls.RunControlsV2 import DATASETS, N_SEEDS
 from utils.GRFPControls.RunControlsV2 import default_out as v2_out
 from utils.GRFPControls.RunRewardTests import VARIANTS, default_out, label
+from utils.Selector.WiGS_MAB import _PREVIOUS_PULL_FORMS
 
 RANDOM, PASSIVE, F075, BEST = "RandomArm (v2)", "Passive", "Fixed w=0.75", "best fixed weight"
 REFS = [RANDOM, F075, BEST]
@@ -220,23 +221,38 @@ def most_pulled_section(present, labels, runs_of):
             + md_table(["Dataset"] + labels, rows))
 
 
+def credit_delay(variant):
+    """Rounds from a pull to its credit: k for multistep, 1 for the previous-pull forms, 0 otherwise."""
+    kw = VARIANTS[variant][1]
+    if kw["reward_form"] == "multistep":
+        return kw["credit_horizon"]
+    return 1 if kw["reward_form"] in _PREVIOUS_PULL_FORMS else 0
+
+
 def leader_section(present, labels, runs_of):
-    rows = []
+    rows, read_at = [], {}
     for d in present:
         row = [d]
         for lb in labels:
             same, last = [], []
             for r in runs_of[(d, lb)]:
+                t0 = 2 + credit_delay(r["variant"])
+                if read_at.setdefault(lb, t0) != t0:
+                    raise SystemExit(f"{lb}: runs with different credit delays")
                 lead = np.argmax(r["state"]["arm_values"], axis=1)
-                same.append(lead[2] == np.argmax(r["state"]["arm_counts"][-1]))
+                same.append(lead[t0] == np.argmax(r["state"]["arm_counts"][-1]))
                 changes = np.flatnonzero(lead[1:] != lead[:-1])
                 last.append(changes[-1] + 1 if len(changes) else 0)
             row.append(f"{np.mean(same):.2f} / {np.median(last):g}")
         rows.append(row)
+    rows.append(["Round the leader is read at"] + [str(read_at[lb]) for lb in labels])
     return ("## Leader after the opening\n\n"
             "Leader at round t = argmax of the arm means logged at round t (ties to the lower weight). Cell: share "
-            "of seeds whose most-pulled arm is the leader at round 2 (the end of rounds 0-2) / median over seeds of "
-            "the last round at which the leader changed.\n\n" + md_table(["Dataset"] + labels, rows))
+            "of seeds whose most-pulled arm is the leader at the first round whose logged means include the credit "
+            "for every pull of rounds 0-2 / median over seeds of the last round at which the leader changed. That "
+            "round is 2 when a pull is credited in its own round and 2 + k when the credit arrives k rounds later "
+            "(multistep_k; k = 1 for drop_rem); the last row gives it. Under delayed credit, arms not yet credited "
+            "have mean 0.\n\n" + md_table(["Dataset"] + labels, rows))
 
 
 def scale_section(present, labels, runs_of):

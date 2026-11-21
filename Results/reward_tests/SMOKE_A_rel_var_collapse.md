@@ -72,13 +72,14 @@ Most-pulled arm per seed = argmax of final pulls; the last row counts datasets w
 
 ## Leader after the opening
 
-Leader at round t = argmax of the arm means logged at round t (ties to the lower weight). Cell: share of seeds whose most-pulled arm is the leader at round 2 (the end of rounds 0-2) / median over seeds of the last round at which the leader changed.
+Leader at round t = argmax of the arm means logged at round t (ties to the lower weight). Cell: share of seeds whose most-pulled arm is the leader at the first round whose logged means include the credit for every pull of rounds 0-2 / median over seeds of the last round at which the leader changed. That round is 2 when a pull is credited in its own round and 2 + k when the credit arrives k rounds later (multistep_k; k = 1 for drop_rem); the last row gives it. Under delayed credit, arms not yet credited have mean 0.
 
 | Dataset | var_collapse_rel | var_collapse_rel_bc | var_collapse_rel_ss |
 |---|---|---|---|
 | bodyfat | 0.55 / 9 | 0.45 / 10.5 | 0.45 / 154.5 |
 | concrete_slump | 0.70 / 2 | 0.40 / 4 | 0.35 / 62.5 |
 | mpg | 0.65 / 4 | 0.45 / 5 | 0.25 / 296 |
+| Round the leader is read at | 2 | 2 | 2 |
 
 ## Scale check: opening rewards against rounds 10-50
 
