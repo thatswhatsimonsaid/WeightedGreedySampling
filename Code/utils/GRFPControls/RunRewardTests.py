@@ -4,9 +4,15 @@ split, raw features, held-out test RMSE, cv_fallback_to_test=False, c=2.0,
 reward_scaling="std", arms {0.25, 0.5, 0.75}). Reward forms are in
 WiGS_MAB_Selector.reward_form.
 
-    Test A (label-free)  var_collapse, var_collapse_bc, var_collapse_ss
-    Test B (ORACLE)      same_state_oracle, same_state_oracle_raw
-    Test C (ORACLE)      multistep_k1, multistep_k5, multistep_k10, multistep_k25
+    Test A (label-free)      var_collapse, var_collapse_bc, var_collapse_ss
+    Test A_rel (label-free)  var_collapse_rel, var_collapse_rel_bc, var_collapse_rel_ss
+    Test B (ORACLE)          same_state_oracle, same_state_oracle_raw
+    Test B_std (ORACLE)      same_state_oracle_std, same_state_oracle_rank
+    Test C (ORACLE)          multistep_k1, multistep_k5, multistep_k10, multistep_k25
+
+A_rel and B_std are the addendum's fixes: the relative variance drop, and
+per-round standardization (or ranks) across arms with no forced opening pulls
+for the full-information variants.
 
 ORACLE variants take the reward from the held-out test set (and, in Test B,
 the pool labels); they are diagnostics, never methods, and carry ORACLE in the
@@ -15,8 +21,9 @@ here for the arm-count pass only.
 
 Round-matched baselines come from the 100 v2 random-arm runs on the same
 dataset: their mean test-RMSE curve (RunLevelReward.baseline) and, for
-var_collapse_bc, their mean per-round variance drop, rebuilt from the logged
-selection histories and each seed's split (no reruns). Each is written once to
+var_collapse_bc / var_collapse_rel_bc, their mean per-round absolute /
+relative variance drop, rebuilt from the logged selection histories and each
+seed's split (no reruns). Each is written once to
 Results/reward_tests/round_baselines/ (tracked), so runs without the v2
 pickles, e.g. on the cluster, use the same arrays.
 
@@ -28,8 +35,13 @@ Usage (from the Code/ directory):
     # smoke test
     python -m utils.GRFPControls.RunRewardTests --local --workers 7 \\
         --datasets concrete_slump bodyfat mpg --seeds 20
-    # one SLURM array task (Cluster/9_RunRewardTests.sbatch)
-    python -m utils.GRFPControls.RunRewardTests --TaskID $SLURM_ARRAY_TASK_ID
+    # smoke test of the fixes
+    python -m utils.GRFPControls.RunRewardTests --local --workers 7 \\
+        --datasets concrete_slump bodyfat mpg --seeds 20 --variants \\
+        var_collapse_rel var_collapse_rel_bc var_collapse_rel_ss \\
+        same_state_oracle_std same_state_oracle_rank
+    # one SLURM array task (Cluster/10_RunRewardTestsC.sbatch)
+    python -m utils.GRFPControls.RunRewardTests --TaskID $SLURM_ARRAY_TASK_ID --variants ...
 """
 
 from utils.GRFPControls import _bootstrap  # noqa: F401
@@ -51,10 +63,11 @@ from utils.GRFPControls.ControlProtocol import ControlTrainCandidateSplit
 from utils.GRFPControls.RunControlsV2 import DATASETS, N_SEEDS, RUN_KWARGS, columnar
 from utils.GRFPControls.RunControlsV2 import default_out as v2_out
 from utils.GRFPControls.RunLevelReward import baseline as error_baseline
-from utils.Selector.WiGS_MAB import variance_drops
+from utils.Selector.WiGS_MAB import relative_variance_drops, variance_drops
 
 BASE_PARAMS = {"mab_c": 2.0, "reward_scaling": "std"}
 ORACLE_SRC = {"reward_source": "test_oracle"}
+NO_OPENING = {"forced_opening": False}
 VARIANTS = {
     "var_collapse":          ("A", {"reward_form": "var_collapse"}),
     "var_collapse_bc":       ("A", {"reward_form": "var_collapse_bc"}),
@@ -66,8 +79,14 @@ VARIANTS = {
     "same_state_oracle":     ("B", {"reward_form": "same_state_oracle", **ORACLE_SRC}),
     "same_state_oracle_raw": ("B", {"reward_form": "same_state_oracle_raw", **ORACLE_SRC}),
     "drop_rem":              ("arms", {"reward_form": "drop_rem", **ORACLE_SRC}),
+    "var_collapse_rel":      ("A_rel", {"reward_form": "var_collapse_rel"}),
+    "var_collapse_rel_bc":   ("A_rel", {"reward_form": "var_collapse_rel_bc"}),
+    "var_collapse_rel_ss":   ("A_rel", {"reward_form": "var_collapse_rel_ss", **NO_OPENING}),
+    "same_state_oracle_std": ("B_std", {"reward_form": "same_state_oracle_std", **NO_OPENING, **ORACLE_SRC}),
+    "same_state_oracle_rank": ("B_std", {"reward_form": "same_state_oracle_rank", **NO_OPENING, **ORACLE_SRC}),
 }
 TEST_VARIANTS = [v for v, (t, _) in VARIANTS.items() if t in ("A", "B", "C")]   # order A, C, B
+FIX_VARIANTS = [v for v, (t, _) in VARIANTS.items() if t in ("A_rel", "B_std")]
 ERROR_BASELINE_FORMS = ("drop_rem", "same_state_oracle", "same_state_oracle_raw", "multistep")
 SEEDS_PER_TASK = 20
 
@@ -113,9 +132,10 @@ def stored_baseline(kind, dataset, compute):
     return b, n
 
 
-def variance_baseline(dataset):
+def variance_baseline(dataset, relative=False):
     """
-    Mean variance drop per round over the v2 random-arm runs on this dataset.
+    Mean variance drop per round over the v2 random-arm runs on this dataset,
+    absolute or relative (`relative_variance_drops`).
 
     Each run's labelled set and pool are rebuilt from its seed's split (same
     order as RunControlIteration: seed, load, split) and its logged queries
@@ -142,7 +162,11 @@ def variance_baseline(dataset):
         drops = []
         for q in queries:
             j = pos[q]
-            drops.append(variance_drops(X_lab, X_cand[in_pool], [int(in_pool[:j].sum())], LAMBDA)[0])
+            iloc = [int(in_pool[:j].sum())]
+            if relative:
+                drops.append(relative_variance_drops(X_lab, X_cand[in_pool], iloc, LAMBDA)[1][0])
+            else:
+                drops.append(variance_drops(X_lab, X_cand[in_pool], iloc, LAMBDA)[0])
             X_lab = np.vstack([X_lab, X_cand[j]])
             in_pool[j] = False
         rows.append(drops)
@@ -160,6 +184,10 @@ def baselines(dataset, variants):
     if "var_collapse_bc" in forms:
         base["var"], n = stored_baseline("var_drop", dataset, lambda: variance_baseline(dataset))
         print(f"{dataset}: variance baseline from {n} random-arm runs, {len(base['var'])} rounds", flush=True)
+    if "var_collapse_rel_bc" in forms:
+        base["var_rel"], n = stored_baseline("var_rel_drop", dataset, lambda: variance_baseline(dataset, True))
+        print(f"{dataset}: relative variance baseline from {n} random-arm runs, {len(base['var_rel'])} rounds",
+              flush=True)
     return base
 
 
@@ -175,6 +203,8 @@ def run_one(dataset, variant, seed, out_root, base, arms=None):
         params.update(reward_baseline=base["error"], total_rounds=len(base["error"]))
     if params["reward_form"] == "var_collapse_bc":
         params["reward_baseline"] = base["var"]
+    if params["reward_form"] == "var_collapse_rel_bc":
+        params["reward_baseline"] = base["var_rel"]
     t0 = time.time()
     out = RunControlIteration(DataFileInput=dataset, Seed=seed, SelectorType="WiGS_MAB_Selector",
                               selector_params=params, **RUN_KWARGS)

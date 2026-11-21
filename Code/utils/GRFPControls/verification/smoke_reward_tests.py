@@ -14,7 +14,14 @@ On one small dataset and a few seeds:
   5. Test C: multistep_k1 equals Step 2's drop_rem exactly; for every k the
      reward at round i is the formula on the logged curve for the pull at
      i - k, and `finalize` credits the last k pulls;
-  6. pull and credit counts add up.
+  6. pull and credit counts add up;
+  7. the relative drop equals the direct (V_{t-1} - V_t) / V_{t-1};
+  8. Test A_rel: the credited rewards are the logged relative drops (less
+     b(t) for _bc, standardized across arms for _ss);
+  9. Test B_std: the rewards are the logged d_k standardized (or ranked)
+     across arms, the pulled arm's refit equals the next test RMSE, and with
+     no forced opening round 0 pulls w=0.5 and every later pull is an argmax
+     of the previous round's arm means.
 
 Exits non-zero on any failure.
 
@@ -38,7 +45,7 @@ from utils.GRFPControls import RunLevelReward as L
 from utils.GRFPControls import RunRewardTests as R
 from utils.GRFPControls.ControlLoop import _load_dataset
 from utils.GRFPControls.ControlProtocol import ControlTrainCandidateSplit
-from utils.Selector.WiGS_MAB import variance_drops
+from utils.Selector.WiGS_MAB import centered_ranks, relative_variance_drops, standardize, variance_drops
 
 
 def load(path):
@@ -61,6 +68,30 @@ def direct_drop(X_lab, X_pool, j, lam):
     return np.einsum("ij,jk,ik->", rest, before, rest) - np.einsum("ij,jk,ik->", rest, after, rest)
 
 
+def direct_rel(X_lab, X_pool, j, lam):
+    """The same drop over the summed variance before the query, over the pool less X_pool[j]."""
+    rest = np.delete(X_pool, j, axis=0)
+    if len(rest) == 0:
+        return 0.0
+    before = np.linalg.inv(X_lab.T @ X_lab + lam * np.eye(X_lab.shape[1]))
+    return direct_drop(X_lab, X_pool, j, lam) / np.einsum("ij,jk,ik->", rest, before, rest)
+
+
+def replay_states(d, seed, st):
+    """(labelled design, pool, candidate positions) at every logged round of a run."""
+    random.seed(seed)
+    np.random.seed(seed)
+    df_Train, df_Candidate, _ = ControlTrainCandidateSplit(_load_dataset(d), R.CANDIDATE_PROPORTION)
+    X_lab = get_features_and_target(df_Train, "Y")[0].values
+    X_c = get_features_and_target(df_Candidate, "Y")[0]
+    pool = list(X_c.index)
+    for i, pulled in enumerate(st["arm_pulled"]):
+        yield i, X_lab, X_c.loc[pool].values, [pool.index(c) for c in st["candidates_by_arm"][i]]
+        q = st["candidates_by_arm"][i][pulled]
+        X_lab = np.vstack([X_lab, X_c.loc[q].values])
+        pool.remove(q)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="concrete_slump")
@@ -69,8 +100,8 @@ def main():
     d = args.data
     fail = []
     tmp = os.path.join(tempfile.mkdtemp(), "raw")
-    base = R.baselines(d, R.TEST_VARIANTS)
-    b, bv = base["error"], base["var"]
+    base = R.baselines(d, R.TEST_VARIANTS + R.FIX_VARIANTS)
+    b, bv, bvr = base["error"], base["var"], base["var_rel"]
     T = len(b)
 
     for seed in range(args.seeds):
@@ -83,7 +114,7 @@ def main():
         if not defaults_ok:
             fail.append(f"seed {seed}: a default form no longer reproduces")
 
-        runs = {v: load(R.run_one(d, v, seed, tmp, base)[0]) for v in R.TEST_VARIANTS}
+        runs = {v: load(R.run_one(d, v, seed, tmp, base)[0]) for v in R.TEST_VARIANTS + R.FIX_VARIANTS}
 
         ### 2. Closed form vs direct, on the logged states of var_collapse ###
         st = runs["var_collapse"]["state"]
@@ -168,8 +199,53 @@ def main():
             if r["state"]["arm_counts"][-1].sum() != len(r["state"]["arm_pulled"]):
                 fail.append(f"seed {seed}: {v} pull counts do not add up")
 
+        ### 7. Relative drop vs direct, on the logged states of var_collapse_rel ###
+        st = runs["var_collapse_rel"]["state"]
+        worst_rel = 0.0
+        for i, X_lab, X_pool, ilocs in replay_states(d, seed, st):
+            fast = relative_variance_drops(X_lab, X_pool, ilocs, R.LAMBDA)[1]
+            if not np.array_equal(fast, st["var_rel_drop_by_arm"][i]):
+                fail.append(f"seed {seed} round {i}: logged relative drops differ from a recomputation")
+                break
+            if i % 10 == 0 or i == len(st["arm_pulled"]) - 1:
+                slow = np.array([direct_rel(X_lab, X_pool, j, R.LAMBDA) for j in ilocs])
+                worst_rel = max(worst_rel, float(np.max(np.abs(fast - slow) / np.maximum(np.abs(slow), 1e-12))))
+        if worst_rel > 1e-6:
+            fail.append(f"seed {seed}: relative variance drop off by {worst_rel:.2g} (relative)")
+
+        ### 8. Test A_rel rewards ###
+        for v in ("var_collapse_rel", "var_collapse_rel_bc", "var_collapse_rel_ss"):
+            st = runs[v]["state"]
+            rel, n = st["var_rel_drop_by_arm"], len(st["arm_pulled"])
+            if v == "var_collapse_rel_ss":
+                ok = np.allclose(st["rewards_by_arm"], np.array([standardize(x) for x in rel]), rtol=1e-12, atol=1e-12)
+            else:
+                expect = rel[np.arange(n), st["arm_pulled"]] - (bvr[:n] if v == "var_collapse_rel_bc" else 0)
+                ok = np.allclose(st["reward"], expect, rtol=1e-12, atol=0)
+            if not ok:
+                fail.append(f"seed {seed}: {v} rewards are not the logged relative drops")
+
+        ### 9. Test B_std, and no forced opening ###
+        for v in ("same_state_oracle_std", "same_state_oracle_rank"):
+            st, c = runs[v]["state"], runs[v]["curves"]["test"]
+            n = len(st["arm_pulled"])
+            if not np.array_equal(st["same_state_rmse_by_arm"][np.arange(n), st["arm_pulled"]], c[1:n + 1]):
+                fail.append(f"seed {seed}: {v} pulled same-state RMSE != next test RMSE")
+            f = standardize if v == "same_state_oracle_std" else centered_ranks
+            expect = np.array([f(x) for x in c[:n, None] - st["same_state_rmse_by_arm"]])
+            if not np.allclose(st["rewards_by_arm"], expect, rtol=1e-12, atol=1e-12):
+                fail.append(f"seed {seed}: {v} rewards do not follow from the logged d_k")
+        for v in ("var_collapse_rel_ss", "same_state_oracle_std", "same_state_oracle_rank"):
+            st = runs[v]["state"]
+            vals, pulled = st["arm_values"], st["arm_pulled"]
+            greedy = all(np.isclose(vals[i - 1][pulled[i]], vals[i - 1].max(), rtol=1e-9, atol=1e-12)
+                         for i in range(1, len(pulled)))
+            if not (pulled[0] == 1 and st["ucb_tied"][0] and greedy
+                    and (st["credit_counts"][-1] == len(pulled)).all()):
+                fail.append(f"seed {seed}: {v} does not start at w=0.5 and follow the argmax of the means")
+
         print(f"seed {seed}: defaults reproduce {defaults_ok} | "
-              f"variance closed form worst rel. error {worst:.2g} | "
+              f"variance closed form worst rel. error {worst:.2g} (relative drop {worst_rel:.2g}) | "
               f"final pulls " + "; ".join(f"{v} {r['state']['arm_counts'][-1].astype(int).tolist()}"
                                           for v, r in runs.items()), flush=True)
 

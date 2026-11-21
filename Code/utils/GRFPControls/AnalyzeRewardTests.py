@@ -14,10 +14,17 @@ that have both).
 
 With all 13 datasets at 100 seeds the output is SUMMARY_<test>.md, otherwise
 SMOKE_<test>.md, in Results/reward_tests/, with the paired rows in a CSV beside
-it. Tables only.
+it. Tables only. A_rel adds the reward-scale check; B_std adds the refit check;
+every test adds the most-pulled arm per seed and the leader after the opening.
+
+The same-state diagnostics (per-round spread of d_k against seed noise, how
+often the largest d_k is the best fixed arm, sign agreement of d_0.75 - d_0.25
+with the fixed-weight areas) go to B_DIAGNOSTICS.md (SMOKE_B_DIAGNOSTICS.md
+until the B_std variants are complete), with the best fixed weights checked
+against SUMMARY_v2.md.
 
 Usage (from the Code/ directory):
-    python -m utils.GRFPControls.AnalyzeRewardTests [--tests A B C]
+    python -m utils.GRFPControls.AnalyzeRewardTests [--tests A_rel B_std C]
 """
 
 from utils.GRFPControls import _bootstrap  # noqa: F401
@@ -26,6 +33,7 @@ import argparse
 import glob
 import os
 import pickle
+import re
 
 import numpy as np
 import pandas as pd
@@ -44,9 +52,15 @@ ARM_FIXED = ["Fixed w=0.25", "Fixed w=0.50", "Fixed w=0.75"]
 BUDGETS = ("25", "100")
 K1 = label("multistep_k1")
 TITLES = {"A": "Test A: variance-collapse reward (label-free)",
+          "A_rel": "Test A_rel: relative variance-collapse reward (label-free)",
           "B": "Test B: same-state comparison (ORACLE: pool labels and held-out test RMSE)",
+          "B_std": "Test B_std: same-state comparison, standardized or ranked across arms, no forced opening "
+                   "(ORACLE: pool labels and held-out test RMSE)",
           "C": "Test C: multi-step credit (ORACLE: held-out test RMSE)"}
-NAMES = {"A": "A_var_collapse", "B": "B_same_state", "C": "C_multistep"}
+NAMES = {"A": "A_var_collapse", "A_rel": "A_rel_var_collapse", "B": "B_same_state",
+         "B_std": "B_std_same_state", "C": "C_multistep"}
+B_DIAG_VARIANTS = ["same_state_oracle", "same_state_oracle_std", "same_state_oracle_rank"]
+SCALE_LIMIT = 20
 
 
 def cell(x):
@@ -169,10 +183,15 @@ def score(test, runs, curves):
                     + md_table(["Dataset"] + labels + ["Best fixed (25%)", "Best fixed (full)"], rows))
 
     sections.append(most_pulled_section(present, labels, runs_of))
+    sections.append(leader_section(present, labels, runs_of))
 
     ### 5. Test-specific ###
+    if test == "A_rel":
+        sections.append(scale_section(present, labels, runs_of))
     if test == "B":
         sections.append(same_state_section(present, labels, runs_of, W, best))
+    if test == "B_std":
+        sections.append(refit_section(present, labels, runs_of))
     if test == "C":
         sections.append(reproduction_section(present, runs_of))
 
@@ -199,6 +218,184 @@ def most_pulled_section(present, labels, runs_of):
             "Most-pulled arm per seed = argmax of final pulls; the last row counts datasets whose most common "
             "most-pulled arm is w=0.75. Ties go to the lower weight.\n\n"
             + md_table(["Dataset"] + labels, rows))
+
+
+def leader_section(present, labels, runs_of):
+    rows = []
+    for d in present:
+        row = [d]
+        for lb in labels:
+            same, last = [], []
+            for r in runs_of[(d, lb)]:
+                lead = np.argmax(r["state"]["arm_values"], axis=1)
+                same.append(lead[2] == np.argmax(r["state"]["arm_counts"][-1]))
+                changes = np.flatnonzero(lead[1:] != lead[:-1])
+                last.append(changes[-1] + 1 if len(changes) else 0)
+            row.append(f"{np.mean(same):.2f} / {np.median(last):g}")
+        rows.append(row)
+    return ("## Leader after the opening\n\n"
+            "Leader at round t = argmax of the arm means logged at round t (ties to the lower weight). Cell: share "
+            "of seeds whose most-pulled arm is the leader at round 2 (the end of rounds 0-2) / median over seeds of "
+            "the last round at which the leader changed.\n\n" + md_table(["Dataset"] + labels, rows))
+
+
+def scale_section(present, labels, runs_of):
+    """Median |reward| over rounds 0-2 divided by the median over rounds 10-50, all seeds pooled."""
+    def ratio(x):
+        early, mid = np.abs(x[:, 0:3]), np.abs(x[:, 10:51])
+        return np.median(early[~np.isnan(early)]) / np.median(mid[~np.isnan(mid)])
+
+    rows, ok = [], {lb: True for lb in labels}
+    for d in present:
+        row = [d]
+        for lb in labels:
+            q = ratio(np.stack([r["state"]["rewards_by_arm"] for r in runs_of[(d, lb)]]))
+            ok[lb] &= bool(q < SCALE_LIMIT)
+            row.append(f"{q:.3g}")
+        rs = [r for lb in labels for r in runs_of[(d, lb)]]
+        pulled = [(np.arange(len(r["state"]["arm_pulled"])), r["state"]["arm_pulled"]) for r in rs]
+        for key in ("var_rel_drop_by_arm", "var_drop_by_arm"):
+            row.append(f"{ratio(np.stack([r['state'][key][i, a] for r, (i, a) in zip(rs, pulled)])):.3g}")
+        rows.append(row)
+    rows.append([f"Under {SCALE_LIMIT} on every dataset"] + ["yes" if ok[lb] else "no" for lb in labels] + ["", ""])
+    return ("## Scale check: opening rewards against rounds 10-50\n\n"
+            "Median |reward| over rounds 0-2 divided by the median |reward| over rounds 10-50, all seeds pooled; "
+            "rewards are every reward credited in those rounds (one per round under bandit feedback, one per arm "
+            "under full information). The last two columns give the same ratio for the pulled candidate's "
+            "relative and absolute variance drop, pooled over the variants.\n\n"
+            + md_table(["Dataset"] + [f"{lb}, reward" for lb in labels]
+                       + ["Relative drop, pulled candidate", "Absolute drop, pulled candidate"], rows))
+
+
+def refit_section(present, labels, runs_of):
+    lines = []
+    for lb in labels:
+        eq = tot = tied = 0
+        for d in present:
+            for r in runs_of[(d, lb)]:
+                st, c = r["state"], r["curves"]["test"]
+                n = len(st["arm_pulled"])
+                eq += int((st["same_state_rmse_by_arm"][np.arange(n), st["arm_pulled"]] == c[1:n + 1]).sum())
+                tot += n
+                tied += int(st["ucb_tied"].sum())
+        lines.append(f"{lb}: pulled arm's same-state test RMSE equal to the next round's test RMSE on {eq} / {tot} "
+                     f"rounds; arm chosen among tied means on {tied} / {tot} rounds (round 0, w=0.5 by "
+                     "convention, included).")
+    return "## Same-state checks\n\n" + "\n".join(f"- {x}" for x in lines)
+
+
+def wilson(x, n, z=1.96):
+    if n == 0:
+        return np.nan, np.nan
+    p, den = x / n, 1 + z * z / n
+    c, h = (p + z * z / (2 * n)) / den, z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+    return c - h, c + h
+
+
+def share_cell(x, n):
+    lo, hi = wilson(x, n)
+    return f"{x / n:.3f} [{lo:.3f}, {hi:.3f}]" if n else "n/a"
+
+
+def v2_fixed(root, curves):
+    """
+    Per dataset and budget, from the September fixed-weight curves at all 100 seeds: the best fixed weight
+    (checked against SUMMARY_v2.md), the best among the arm weights, and the mean areas of w=0.25 and w=0.75.
+    """
+    A = areas({k: v for k, v in curves.items() if k[1] in FIXED})
+    out = {}
+    for d in DATASETS:
+        for b in BUDGETS:
+            m = A[A.dataset == d].groupby("selector")[f"area_{b}"].mean()
+            out[(d, b)] = {"best": m[FIXED].idxmin(), "best_arm": m[ARM_FIXED].idxmin(),
+                           "m25": m["Fixed w=0.25"], "m75": m["Fixed w=0.75"]}
+    listed = {}
+    with open(os.path.join(root, "Results", "controls_v2", "SUMMARY_v2.md"), encoding="utf-8") as fh:
+        for line in fh:
+            m = re.match(r"^\| (\w+) \| (Fixed w=[\d.]+) \| .* \| (Fixed w=[\d.]+) \|", line)
+            if m:
+                listed[(m[1], "25")], listed[(m[1], "100")] = m[2], m[3]
+    wrong = {k: (v["best"], listed.get(k)) for k, v in out.items() if listed.get(k) != v["best"]}
+    if wrong:
+        raise SystemExit(f"best fixed weights differ from SUMMARY_v2.md: {wrong}")
+    return out
+
+
+def b_diagnostics(root, runs, curves):
+    fixed = v2_fixed(root, curves)
+    by = {}
+    for r in runs:
+        if r["variant"] in B_DIAG_VARIANTS:
+            by.setdefault((r["dataset"], r["variant"]), []).append(r)
+    if not by:
+        return None
+    complete = all(len(by.get((d, v), [])) == N_SEEDS for d in DATASETS for v in B_DIAG_VARIANTS[1:])
+    rows1, rows2, rows3 = [], [], []
+    for d in DATASETS:
+        f25, f100 = fixed[(d, "25")], fixed[(d, "100")]
+        arm = {b: (f["best"] if f["best"] in ARM_FIXED else f["best_arm"]) for b, f in (("25", f25), ("100", f100))}
+        k = {b: ARM_FIXED.index(arm[b]) for b in BUDGETS}
+        order = {b: "0.75 lower" if f["m75"] < f["m25"] else "0.25 lower" for b, f in (("25", f25), ("100", f100))}
+        for v in B_DIAG_VARIANTS:
+            rs = sorted(by.get((d, v), []), key=lambda r: r["seed"])
+            if not rs:
+                continue
+            lb, S = label(v), len(rs)
+            Dk = np.stack([r["state"]["same_state_d"] for r in rs])               # seeds x rounds x arms
+            distinct = np.stack([r["state"]["candidates_distinct"] for r in rs])  # seeds x rounds
+            ne = n_early(rs[0]["curves"]["test"])
+
+            ### 1. Spread across arms relative to seed noise ###
+            gap = (Dk.max(axis=2) - Dk.min(axis=2)).mean(axis=0)
+            noise = Dk.std(axis=0, ddof=1).mean(axis=1)
+            ratio = np.where(noise > 0, gap / np.where(noise > 0, noise, 1.0), np.nan)
+            rows1.append([d, lb, S, f"{np.nanmedian(ratio):.3g}", f"{np.nanmedian(ratio[:ne]):.3g}"])
+
+            ### 2. Largest d_k on the best fixed arm (ties split) ###
+            ismax = Dk == Dk.max(axis=2, keepdims=True)
+            share = ismax / ismax.sum(axis=2, keepdims=True)
+            cells = []
+            for mask in (np.ones_like(distinct), distinct):
+                for b, rounds in (("100", slice(None)), ("25", slice(0, ne))):
+                    m = mask[:, rounds]
+                    cells.append(share_cell(share[:, rounds, k[b]][m].sum(), int(m.sum())))
+            rows2.append([d, lb, S, f"{f25['best']} / {f100['best']}", f"{arm['25']} / {arm['100']}"]
+                         + cells + ["0.333"])
+
+            ### 3. Sign of d_0.75 - d_0.25 against the fixed-weight areas ###
+            diff = Dk[:, :, ARMS.index(0.75)] - Dk[:, :, ARMS.index(0.25)]
+            cells = []
+            for b, rounds in (("100", slice(None)), ("25", slice(0, ne))):
+                x = diff[:, rounds]
+                used = x != 0
+                agree = (x > 0) == (order[b] == "0.75 lower")
+                cells.append(f"{share_cell(int((agree & used).sum()), int(used.sum()))} ({int(used.sum())} / {x.size})")
+            rows3.append([d, lb, S, f"{order['100']} / {order['25']}"] + cells)
+
+    md = ("# Test B diagnostics: same-state comparison of the arms (ORACLE)\n\n"
+          "d_k = test-RMSE drop from adding arm k's candidate, with its pool label, to the labelled set, all three "
+          "from the same state. Rounds are pooled over seeds; binomial CIs are Wilson 95% intervals that treat "
+          "rounds as independent. First 25% = the rounds areas() counts in the 25% budget.\n\n"
+          "## 1. Per-round spread of d_k relative to seed noise\n\n"
+          "Per round t: gap = mean over seeds of (max_k d_k - min_k d_k); noise = standard deviation of d_k across "
+          "seeds (ddof=1), averaged over the three arms; the table gives the median of gap / noise over rounds "
+          "(rounds with zero noise skipped).\n\n"
+          + md_table(["Dataset", "Variant", "Seeds", "Median over rounds", "Median over first 25% of rounds"], rows1)
+          + "\n\n## 2. Share of rounds where the largest d_k is the best fixed weight\n\n"
+          "Best fixed = lowest mean area among w in {0, 0.25, 0.5, 0.75, 1} at 100 seeds, as in SUMMARY_v2.md "
+          "(matching budget: full for all rounds, 25% for the first 25% of rounds). Where it is w=0 or w=1, which "
+          "no arm has, the arm scored is the best of w in {0.25, 0.5, 0.75}. Tied maxima share the round equally. "
+          "Chance = 1/3.\n\n"
+          + md_table(["Dataset", "Variant", "Seeds", "Best fixed (25% / full)", "Arm scored (25% / full)",
+                      "All rounds", "First 25% of rounds", "Distinct candidates, all rounds",
+                      "Distinct candidates, first 25%", "Chance"], rows2)
+          + "\n\n## 3. Sign of d_0.75 - d_0.25 against the fixed-weight areas\n\n"
+          "Agreement = d_0.75 > d_0.25 when fixed w=0.75 has the lower mean area (100 seeds) and d_0.75 < d_0.25 "
+          "when fixed w=0.25 has; rounds with d_0.75 = d_0.25 (same candidate) are left out. All rounds use the "
+          "full-budget order, the first 25% the 25%-budget order. Cell: share [95% CI] (rounds used / rounds).\n\n"
+          + md_table(["Dataset", "Variant", "Seeds", "Lower area (full / 25%)", "All rounds",
+                      "First 25% of rounds"], rows3) + "\n")
+    return ("B_DIAGNOSTICS" if complete else "SMOKE_B_DIAGNOSTICS"), md
 
 
 def same_state_section(present, labels, runs_of, W, best):
@@ -275,12 +472,20 @@ def reproduction_section(present, runs_of):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.dirname(os.getcwd()))
-    ap.add_argument("--tests", nargs="+", default=["A", "B", "C"], choices=["A", "B", "C"])
+    ap.add_argument("--tests", nargs="+", default=["A_rel", "B_std", "C"], choices=list(NAMES))
     args = ap.parse_args()
     raw = default_out()
     out_dir = os.path.dirname(raw)
     curves, _ = load(args.root, v2_out("v2"))
     runs = load_runs(raw)
+    if {"B", "B_std"} & set(args.tests):
+        res = b_diagnostics(args.root, runs, curves)
+        if res is not None:
+            name, md = res
+            with open(os.path.join(out_dir, f"{name}.md"), "w", encoding="utf-8") as fh:
+                fh.write(md)
+            print(md)
+            print(f"-> {os.path.join(out_dir, name + '.md')}")
     for test in args.tests:
         res = score(test, runs, curves)
         if res is None:

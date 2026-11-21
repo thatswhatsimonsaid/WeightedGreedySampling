@@ -1,4 +1,9 @@
 #!/bin/bash
+# SUPERSEDED by the addendum to the reward-tests brief: do not submit as is.
+# Test C runs through 10_RunRewardTestsC.sbatch (k = 1 comes from Step 2), and
+# Tests A and B are replaced by A_rel and B_std, whose full sweeps wait for
+# review. Kept as the record of the original plan.
+#
 # Three reward tests for the WiGS bandit (RunRewardTests.py), full sweep:
 # Tests A (var_collapse x3), C (multistep_k1/5/10/25) and B (same_state x2),
 # 13 datasets, 100 seeds. Run only after the smoke tables are reviewed.

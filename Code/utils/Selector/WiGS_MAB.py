@@ -2,16 +2,30 @@
 import numpy as np
 import pandas as pd
 from scipy.spatial.distance import cdist
+from scipy.stats import rankdata
 from utils.Auxiliary.DataFrameUtils import get_features_and_target
 
 ### Reward forms ###
 # Credited at the next call to the arm pulled at the previous one, from the error passed in.
 _PREVIOUS_PULL_FORMS = ("drop", "level", "level_bc", "drop_rem")
-_VAR_FORMS = ("var_collapse", "var_collapse_bc", "var_collapse_ss")
-_SAME_STATE_FORMS = ("same_state_oracle", "same_state_oracle_raw")
+_VAR_REL_FORMS = ("var_collapse_rel", "var_collapse_rel_bc", "var_collapse_rel_ss")
+_VAR_FORMS = ("var_collapse", "var_collapse_bc", "var_collapse_ss") + _VAR_REL_FORMS
+_SAME_STATE_FORMS = ("same_state_oracle", "same_state_oracle_raw", "same_state_oracle_std",
+                     "same_state_oracle_rank")
 # Every arm is credited every round; counts are rewards received, equal across arms.
-_FULL_INFO_FORMS = ("var_collapse_ss",) + _SAME_STATE_FORMS
+_FULL_INFO_FORMS = ("var_collapse_ss", "var_collapse_rel_ss") + _SAME_STATE_FORMS
 REWARD_FORMS = _PREVIOUS_PULL_FORMS + _VAR_FORMS + _SAME_STATE_FORMS + ("multistep",)
+STANDARDIZE_EPS = 1e-12
+
+
+def standardize(d):
+    """Per-round standardization across arms: (d - mean) / (sd + eps), sd with ddof=0."""
+    return (d - d.mean()) / (d.std() + STANDARDIZE_EPS)
+
+
+def centered_ranks(d):
+    """Rank across arms, centred: +1 / 0 / -1 for the largest / middle / smallest of three; ties split."""
+    return rankdata(d) - (len(d) + 1) / 2
 
 
 def variance_drops(X_labeled, X_pool, cand_ilocs, lam):
@@ -39,6 +53,30 @@ def variance_drops(X_labeled, X_pool, cand_ilocs, lam):
     Z = X_pool @ np.linalg.solve(A, X_pool[cand_ilocs].T)
     self_term = Z[cand_ilocs, np.arange(len(cand_ilocs))]
     return ((Z ** 2).sum(axis=0) - self_term ** 2) / (1.0 + self_term)
+
+
+def pool_variance(X_labeled, X_pool, cand_ilocs, lam):
+    """
+    V_{t-1} for each candidate: the summed predictive variance over the pool less
+    that candidate, before it is labelled (same v(x) as `variance_drops`).
+    """
+    X_labeled = np.asarray(X_labeled, dtype=float)
+    X_pool = np.asarray(X_pool, dtype=float)
+    A = X_labeled.T @ X_labeled + lam * np.eye(X_labeled.shape[1])
+    v = np.einsum("ij,ji->i", X_pool, np.linalg.solve(A, X_pool.T))
+    return v.sum() - v[cand_ilocs]
+
+
+def relative_variance_drops(X_labeled, X_pool, cand_ilocs, lam):
+    """
+    (V_{t-1} - V_t) / V_{t-1} per candidate, both sums over the pool less the candidate.
+
+    Returns (absolute drops, relative drops). The relative drop is 0 when the pool
+    less the candidate is empty (the last query of a run).
+    """
+    drops = variance_drops(X_labeled, X_pool, cand_ilocs, lam)
+    V = pool_variance(X_labeled, X_pool, cand_ilocs, lam)
+    return drops, np.divide(drops, V, out=np.zeros_like(drops), where=V > 0)
 
 
 class WiGS_MAB_Selector:
@@ -75,6 +113,8 @@ class WiGS_MAB_Selector:
                  reward_baseline=None,
                  total_rounds: int = None,
                  credit_horizon: int = 1,
+                 forced_opening: bool = True,
+                 Seed: int = None,
                  **kwargs):
         
         """
@@ -130,22 +170,43 @@ class WiGS_MAB_Selector:
                     k = `credit_horizon`, credited at round t + k - 1; credits
                     still pending when the run ends are resolved by `finalize`
                     with the last error. k = 1 is "drop_rem".
+                "var_collapse_rel", "var_collapse_rel_bc": as "var_collapse" and
+                    "var_collapse_bc" with the relative drop (V_{t-1} - V_t) / V_{t-1}
+                    (`relative_variance_drops`), V the summed variance over the
+                    pool less the queried point; the baseline is on that scale.
+                "var_collapse_rel_ss": full information, each arm's relative drop
+                    standardized across the arms that round (`standardize`).
+                "same_state_oracle_std": as "same_state_oracle" with d_k
+                    standardized across the arms that round and no (T - t) weight.
+                "same_state_oracle_rank": the same with +1 / 0 / -1 for the arm
+                    with the largest / middle / smallest d_k (`centered_ranks`).
                 Full-information forms choose the arm from earlier rounds'
                 rewards, then credit every arm from the same state, so a round's
                 rewards are used from the next round on, as in the bandit forms.
                 Their UCB mean and bonus use the rewards received (equal across
-                arms), so after the opening pull of each arm the choice is the
-                argmax of the means. "multistep" averages over the credits
+                arms), so after the opening (see `forced_opening`) the choice is
+                the argmax of the means. "multistep" averages over the credits
                 received and keeps the pull count in the bonus.
             reward_baseline (array-like, optional): b(t) per round, required by
                 "level_bc", "drop_rem", "same_state_oracle_raw" and "multistep"
-                (mean error curve) and by "var_collapse_bc" (mean variance drop
-                per round). Built from other runs on the same dataset, so the
-                forms using it are diagnostics, not methods.
+                (mean error curve) and by "var_collapse_bc" / "var_collapse_rel_bc"
+                (mean absolute / relative variance drop per round). Built from
+                other runs on the same dataset, so the forms using it are
+                diagnostics, not methods.
             total_rounds (int, optional): T, the number of error evaluations in
-                a run (curve length); required by "drop_rem", the same-state
-                forms and "multistep".
+                a run (curve length); required by "drop_rem", "multistep",
+                "same_state_oracle" and "same_state_oracle_raw".
             credit_horizon (int, optional): k for "multistep".
+            forced_opening (bool, optional): True (default) pulls each arm once,
+                in order, in the first rounds. False, for full-information forms
+                only, uses the UCB index from round 0 with every arm at count 0
+                and value 0. Ties of the index (equal to within 1e-9 relative)
+                are logged per round as `ucb_tied`: at round 0, where every arm
+                ties, the arm nearest the middle of `mab_arms` is pulled (w=0.5
+                for three arms); later, one of the tied arms is drawn from a
+                generator seeded by `Seed`, which leaves the global RNG alone.
+            Seed (int, optional): Seeds that tie-break generator; the learning
+                loop passes the run's seed. Unused when forced_opening=True.
             **kwargs: Accepts and ignores additional keyword arguments for consistency.
         """
 
@@ -160,19 +221,24 @@ class WiGS_MAB_Selector:
         self.reward_source = reward_source
         if reward_form not in REWARD_FORMS:
             raise ValueError(f"reward_form must be one of {REWARD_FORMS}, got {reward_form!r}")
-        if reward_form in ("level_bc", "drop_rem", "var_collapse_bc", "same_state_oracle_raw",
-                           "multistep") and reward_baseline is None:
+        if reward_form in ("level_bc", "drop_rem", "var_collapse_bc", "var_collapse_rel_bc",
+                           "same_state_oracle_raw", "multistep") and reward_baseline is None:
             raise ValueError(f"reward_form={reward_form!r} needs reward_baseline")
-        if reward_form in ("drop_rem", "multistep") + _SAME_STATE_FORMS and total_rounds is None:
+        if reward_form in ("drop_rem", "multistep", "same_state_oracle",
+                           "same_state_oracle_raw") and total_rounds is None:
             raise ValueError(f"reward_form={reward_form!r} needs total_rounds")
         if reward_form in _SAME_STATE_FORMS and reward_source != "test_oracle":
             raise ValueError(f"reward_form={reward_form!r} needs reward_source='test_oracle'")
         if int(credit_horizon) < 1:
             raise ValueError(f"credit_horizon must be >= 1, got {credit_horizon!r}")
+        if not forced_opening and reward_form not in _FULL_INFO_FORMS:
+            raise ValueError("forced_opening=False needs a full-information reward_form")
         self.reward_form = reward_form
         self.reward_baseline = None if reward_baseline is None else np.asarray(reward_baseline, dtype=float)
         self.total_rounds = total_rounds
         self.credit_horizon = int(credit_horizon)
+        self.forced_opening = bool(forced_opening)
+        self._tie_rng = np.random.default_rng(None if Seed is None else Seed + 200_000)
         self.needs_same_state_eval = reward_form in _SAME_STATE_FORMS
         
         # MAB state variables
@@ -197,6 +263,16 @@ class WiGS_MAB_Selector:
         self.arm_values[arm] = old_value + (reward - old_value) / self.credit_counts[arm]
         self._rewards_this_round[arm] = reward
         return reward
+
+    ### Argmax for forced_opening=False: round 0 takes the middle arm, later ties a seeded draw ###
+    def _argmax_no_opening(self, scores):
+        top = np.flatnonzero(np.isclose(scores, scores.max(), rtol=1e-9, atol=1e-12))
+        if len(top) == 1:
+            return int(top[0]), False
+        if self.iteration == 0:
+            mid = (len(self.arms) - 1) / 2
+            return int(top[np.argmin(np.abs(top - mid))]), True
+        return int(self._tie_rng.choice(top)), True
 
     ### Multi-step credit: the pull at round p, by the error drop from p to i ###
     def _resolve(self, p, i):
@@ -310,8 +386,12 @@ class WiGS_MAB_Selector:
         arm_to_pull = -1
         exploration_bonus = np.full(len(self.arms), np.nan)
         sigma_hat = np.nan
-        if self.iteration < len(self.arms):
+        ucb_tied = False
+        if self.forced_opening and self.iteration < len(self.arms):
             arm_to_pull = self.iteration
+        elif self.iteration == 0:
+            # No forced opening: every arm is unobserved, so every UCB index is infinite.
+            arm_to_pull, ucb_tied = self._argmax_no_opening(np.full(len(self.arms), np.inf))
         else:
             counts = self.credit_counts if self.reward_form in _FULL_INFO_FORMS else self.arm_counts
             safe_arm_counts = counts + epsilon
@@ -321,8 +401,11 @@ class WiGS_MAB_Selector:
             else:
                 exploration_bonus = self.mab_c * np.sqrt(np.log(self.iteration) / safe_arm_counts)
             ucb_scores = self.arm_values + exploration_bonus
-            arm_to_pull = np.argmax(ucb_scores)
-        
+            if self.forced_opening:
+                arm_to_pull = np.argmax(ucb_scores)
+            else:
+                arm_to_pull, ucb_tied = self._argmax_no_opening(ucb_scores)
+
         w_x = self.arms[arm_to_pull]
         w_y = 1.0 - w_x
         
@@ -347,13 +430,20 @@ class WiGS_MAB_Selector:
             lam = getattr(Model, "regularization", None)
             if lam is None:
                 raise ValueError("variance rewards need a ridge learner exposing `regularization`")
-            drops = variance_drops(X_Train.values, X_Candidate.values, candidate_ilocs, lam)
+            if self.reward_form in _VAR_REL_FORMS:
+                drops, d = relative_variance_drops(X_Train.values, X_Candidate.values, candidate_ilocs, lam)
+                extra["var_rel_drop_by_arm"] = d
+            else:
+                drops = d = variance_drops(X_Train.values, X_Candidate.values, candidate_ilocs, lam)
             if self.reward_form == "var_collapse_ss":
                 for k, r in enumerate(drops - drops.mean()):
                     self._credit(k, r)
+            elif self.reward_form == "var_collapse_rel_ss":
+                for k, r in enumerate(standardize(d)):
+                    self._credit(k, r)
             else:
-                r = drops[arm_to_pull]
-                if self.reward_form == "var_collapse_bc":
+                r = d[arm_to_pull]
+                if self.reward_form in ("var_collapse_bc", "var_collapse_rel_bc"):
                     r = r - self.reward_baseline[self.iteration]
                 self._credit(arm_to_pull, r)
             extra["var_drop_by_arm"] = drops
@@ -362,18 +452,25 @@ class WiGS_MAB_Selector:
                 raise ValueError(f"reward_form={self.reward_form!r} needs `same_state_eval` from the learning loop")
             e_next = np.asarray(same_state_eval([df_Candidate.index[i] for i in candidate_ilocs]), dtype=float)
             d = current_rmse - e_next
-            t = self.iteration + 1
-            remaining = self.total_rounds - t
-            if self.reward_form == "same_state_oracle":
-                rewards = remaining * (d - d.mean())
+            if self.reward_form == "same_state_oracle_std":
+                rewards = standardize(d)
+            elif self.reward_form == "same_state_oracle_rank":
+                rewards = centered_ranks(d)
             else:
-                b = self.reward_baseline
-                rewards = remaining * (d - (b[t - 1] - b[t]))
+                t = self.iteration + 1
+                remaining = self.total_rounds - t
+                if self.reward_form == "same_state_oracle":
+                    rewards = remaining * (d - d.mean())
+                else:
+                    b = self.reward_baseline
+                    rewards = remaining * (d - (b[t - 1] - b[t]))
             for k, r in enumerate(rewards):
                 self._credit(k, r)
             extra.update(same_state_rmse_by_arm=e_next, same_state_d=d)
         elif self.reward_form == "multistep":
             extra["credited_round"] = self.iteration - self.credit_horizon
+        if not self.forced_opening:
+            extra["ucb_tied"] = ucb_tied
         if self.reward_form in _VAR_FORMS + _SAME_STATE_FORMS:
             reward = self._rewards_this_round[arm_to_pull]
 
