@@ -69,7 +69,7 @@ def main():
     d = args.data
     fail = []
     tmp = os.path.join(tempfile.mkdtemp(), "raw")
-    base = R.baselines(d, R.TEST_VARIANTS, tmp)
+    base = R.baselines(d, R.TEST_VARIANTS)
     b, bv = base["error"], base["var"]
     T = len(b)
 

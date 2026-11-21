@@ -16,7 +16,9 @@ here for the arm-count pass only.
 Round-matched baselines come from the 100 v2 random-arm runs on the same
 dataset: their mean test-RMSE curve (RunLevelReward.baseline) and, for
 var_collapse_bc, their mean per-round variance drop, rebuilt from the logged
-selection histories and each seed's split (no reruns).
+selection histories and each seed's split (no reruns). Each is written once to
+Results/reward_tests/round_baselines/ (tracked), so runs without the v2
+pickles, e.g. on the cluster, use the same arrays.
 
 `--arms` sets `mab_arms` (the arm-count pass, after Tests A to C are reviewed).
 
@@ -80,6 +82,10 @@ def default_out():
     return os.path.join(os.path.dirname(os.getcwd()), "Results", "reward_tests", "raw")
 
 
+def baseline_dir():
+    return os.path.join(os.path.dirname(os.getcwd()), "Results", "reward_tests", "round_baselines")
+
+
 def is_oracle(variant):
     return VARIANTS[variant][1].get("reward_source") == "test_oracle"
 
@@ -93,7 +99,21 @@ def out_path(out_root, dataset, variant, seed, arms=None):
     return os.path.join(out_root, dataset, f"{variant}{tag}__seed{seed:03d}.pkl")
 
 
-def variance_baseline(dataset, cache_dir):
+def stored_baseline(kind, dataset, compute):
+    """`compute()` -> (b, n_runs), read from the tracked store when it is there."""
+    path = os.path.join(baseline_dir(), f"{kind}_{dataset}.npz")
+    if os.path.exists(path):
+        z = np.load(path)
+        return z["b"], int(z["n_runs"])
+    b, n = compute()
+    os.makedirs(baseline_dir(), exist_ok=True)
+    tmp = path + ".tmp.npz"
+    np.savez(tmp, b=b, n_runs=n)
+    os.replace(tmp, path)
+    return b, n
+
+
+def variance_baseline(dataset):
     """
     Mean variance drop per round over the v2 random-arm runs on this dataset.
 
@@ -102,10 +122,6 @@ def variance_baseline(dataset, cache_dir):
     (candidates_by_arm at the pulled arm). The rebuild must account for every
     candidate exactly once and give the logged initial-set size.
     """
-    path = os.path.join(cache_dir, f"var_drop_{dataset}.npz")
-    if os.path.exists(path):
-        z = np.load(path)
-        return z["b"], int(z["n_runs"])
     rows = []
     for p in sorted(glob.glob(os.path.join(v2_out("v2"), dataset, "RandomArm_v2__seed*.pkl"))):
         with open(p, "rb") as fh:
@@ -132,22 +148,17 @@ def variance_baseline(dataset, cache_dir):
         rows.append(drops)
     if not rows:
         raise SystemExit(f"no v2 random-arm runs for {dataset}")
-    b = np.mean(np.asarray(rows, dtype=float), axis=0)
-    os.makedirs(cache_dir, exist_ok=True)
-    tmp = path + ".tmp.npz"
-    np.savez(tmp, b=b, n_runs=len(rows), per_run=np.asarray(rows, dtype=float))
-    os.replace(tmp, path)
-    return b, len(rows)
+    return np.mean(np.asarray(rows, dtype=float), axis=0), len(rows)
 
 
-def baselines(dataset, variants, out_root):
+def baselines(dataset, variants):
     forms = {VARIANTS[v][1]["reward_form"] for v in variants}
     base = {}
     if forms & set(ERROR_BASELINE_FORMS):
-        base["error"], n = error_baseline(dataset, "test_oracle")
+        base["error"], n = stored_baseline("error", dataset, lambda: error_baseline(dataset, "test_oracle"))
         print(f"{dataset}: error baseline from {n} random-arm runs, T={len(base['error'])}", flush=True)
     if "var_collapse_bc" in forms:
-        base["var"], n = variance_baseline(dataset, os.path.join(os.path.dirname(out_root), "baselines"))
+        base["var"], n = stored_baseline("var_drop", dataset, lambda: variance_baseline(dataset))
         print(f"{dataset}: variance baseline from {n} random-arm runs, {len(base['var'])} rounds", flush=True)
     return base
 
@@ -219,7 +230,7 @@ def main():
             raise SystemExit(f"TaskID {args.TaskID} outside 1..{len(T)}")
         dataset, variant, seeds = T[args.TaskID - 1]
         print(f"--- {dataset} | {variant} | seeds {seeds[0]}-{seeds[-1]} ---", flush=True)
-        base = baselines(dataset, [variant], out_root)
+        base = baselines(dataset, [variant])
         for s in seeds:
             _, el = run_one(dataset, variant, s, out_root, base, args.arms)
             print(f"    seed {s}: " + ("exists" if el is None else f"{el/60:.1f} min"), flush=True)
@@ -228,7 +239,7 @@ def main():
     if not args.local:
         raise SystemExit("pass --TaskID (cluster) or --local")
 
-    base = {d: baselines(d, args.variants, out_root) for d in args.datasets}
+    base = {d: baselines(d, args.variants) for d in args.datasets}
     order = {d: i for i, d in enumerate(["dgp_three_regime", "dgp_two_regime", "qsar",
                                          "housing", "no2", "pm10", "mpg", "beer"])}
     jobs = sorted([(d, v, s) for d, v, seeds in T for s in seeds], key=lambda j: order.get(j[0], 99))

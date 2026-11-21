@@ -8,6 +8,9 @@ bootstrap CIs over seeds against the v2 random arm, the September fixed
 w=0.75 and the best fixed weight (lowest mean area among w in {0, 0.25, 0.5,
 0.75, 1} per dataset and budget, in hindsight), all on the same seeds. A test
 is scored on the datasets that have all its variants, on the seeds they share.
+In Test C, k = 1 is Step 2's drop_rem (ORACLE) for every seed without a
+multistep_k1 run; the two are identical by construction (checked on the seeds
+that have both).
 
 With all 13 datasets at 100 seeds the output is SUMMARY_<test>.md, otherwise
 SMOKE_<test>.md, in Results/reward_tests/, with the paired rows in a CSV beside
@@ -65,8 +68,24 @@ def n_early(curve):
     return max(2, int(round(len(curve) * EARLY_FRAC)))
 
 
+def step2_k1(rs):
+    """Step 2's drop_rem as multistep_k1, for the (dataset, seed) pairs without a k1 run."""
+    have = {(r["dataset"], r["seed"]) for r in rs if r["variant"] == "multistep_k1"}
+    out = []
+    for d, s in sorted({(r["dataset"], r["seed"]) for r in rs} - have):
+        p = L.out_path(L.default_out(), d, "drop_rem", "test_oracle", s)
+        if os.path.exists(p):
+            with open(p, "rb") as fh:
+                r = pickle.load(fh)
+            out.append({"dataset": d, "seed": s, "variant": "multistep_k1", "label": K1, "test": "C",
+                        "curves": r["curves"], "state": r["state"], "from_step2": True})
+    return out
+
+
 def score(test, runs, curves):
     rs = [r for r in runs if r["test"] == test]
+    if test == "C":
+        rs += step2_k1(rs)
     labels = [label(v) for v, (t, _) in VARIANTS.items() if t == test and any(r["variant"] == v for r in rs)]
     if not labels:
         return None
@@ -235,9 +254,12 @@ def same_state_section(present, labels, runs_of, W, best):
 
 
 def reproduction_section(present, runs_of):
-    same = tot = 0
+    same = tot = borrowed = 0
     for d in present:
         for r in runs_of.get((d, K1), []):
+            if r.get("from_step2"):
+                borrowed += 1
+                continue
             p = L.out_path(L.default_out(), d, "drop_rem", "test_oracle", r["seed"])
             if os.path.exists(p):
                 with open(p, "rb") as fh:
@@ -245,8 +267,9 @@ def reproduction_section(present, runs_of):
                 tot += 1
                 same += (np.array_equal(r["curves"]["test"], s2["curves"]["test"])
                          and np.array_equal(r["state"]["arm_pulled"], s2["state"]["arm_pulled"]))
-    return ("## Check: multistep_k1 against Step 2 drop_rem (ORACLE)\n\n"
-            f"Runs with identical test-RMSE curve and pull sequence: {same} / {tot}.")
+    return ("## multistep_k1 and Step 2 drop_rem (ORACLE)\n\n"
+            f"- Runs of multistep_k1 with the same test-RMSE curve and pull sequence as Step 2: {same} / {tot}.\n"
+            f"- k = 1 runs taken from Step 2 drop_rem (no multistep_k1 run for that seed): {borrowed}.")
 
 
 def main():
