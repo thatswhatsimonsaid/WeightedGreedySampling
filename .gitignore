@@ -71,3 +71,7 @@ Results/level_reward/raw/
 # Reward-test per-run pickles; the SMOKE_/SUMMARY_ tables and round_baselines/
 # beside them stay tracked.
 Results/reward_tests/raw/
+
+# Label-free same-state per-run pickles; the SMOKE_/SUMMARY_ tables beside
+# them stay tracked.
+Results/label_free/raw/

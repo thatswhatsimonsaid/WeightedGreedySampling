@@ -12,9 +12,13 @@ _VAR_REL_FORMS = ("var_collapse_rel", "var_collapse_rel_bc", "var_collapse_rel_s
 _VAR_FORMS = ("var_collapse", "var_collapse_bc", "var_collapse_ss") + _VAR_REL_FORMS
 _SAME_STATE_FORMS = ("same_state_oracle", "same_state_oracle_raw", "same_state_oracle_std",
                      "same_state_oracle_rank")
+# Same-state comparison with the per-arm error drop estimated without the held-out test set.
+_PROXY_FORMS = ("same_state_proxy",)
+PROXY_LABELS = ("true", "impute", "plugin")
+PROXY_EVALS = ("loo", "valid")
 # Every arm is credited every round; counts are rewards received, equal across arms.
-_FULL_INFO_FORMS = ("var_collapse_ss", "var_collapse_rel_ss") + _SAME_STATE_FORMS
-REWARD_FORMS = _PREVIOUS_PULL_FORMS + _VAR_FORMS + _SAME_STATE_FORMS + ("multistep",)
+_FULL_INFO_FORMS = ("var_collapse_ss", "var_collapse_rel_ss") + _SAME_STATE_FORMS + _PROXY_FORMS
+REWARD_FORMS = _PREVIOUS_PULL_FORMS + _VAR_FORMS + _SAME_STATE_FORMS + ("multistep",) + _PROXY_FORMS
 STANDARDIZE_EPS = 1e-12
 
 
@@ -79,6 +83,51 @@ def relative_variance_drops(X_labeled, X_pool, cand_ilocs, lam):
     return drops, np.divide(drops, V, out=np.zeros_like(drops), where=V > 0)
 
 
+def ridge_hat(X, Y, lam):
+    """
+    Ridge with an unpenalized intercept, the model sklearn's Ridge(alpha=lam) fits, in closed form
+    from the SVD of the centred design X_c = U S V^T.
+
+    Fitted values are mean(Y) + U diag(f) U^T (Y - mean(Y)) with f_j = s_j^2 / (s_j^2 + lam), and the
+    leverages h_ii = 1/n + sum_j U_ij^2 f_j. 1 - h_ii is formed as
+    sum_j U_ij^2 (1 - f_j) + (1 - 1/n - sum_j U_ij^2), which keeps its precision when h_ii is near 1.
+    Exact leave-one-out residuals are then (Y_i - fitted_i) / (1 - h_ii), as for any penalized least
+    squares fit with a fixed quadratic penalty.
+
+    Args:
+        X (np.ndarray): Design, n x p.
+        Y (np.ndarray): Labels, n or n x J (J label vectors sharing the design).
+        lam (float): Ridge penalty.
+
+    Returns:
+        (fitted, one_minus_h, predict): fitted values (shape of Y), 1 - h_ii (length n), and a function
+        mapping rows m x p to predictions (m or m x J).
+    """
+    X = np.asarray(X, dtype=float)
+    Y = np.asarray(Y, dtype=float)
+    n = X.shape[0]
+    xm = X.mean(axis=0)
+    U, s, Vt = np.linalg.svd(X - xm, full_matrices=False)
+    s2 = s ** 2
+    U2 = U ** 2
+    one_minus_h = U2 @ (lam / (s2 + lam)) + (1.0 - 1.0 / n - U2.sum(axis=1))
+    ym = Y.mean(axis=0)
+    UtY = U.T @ (Y - ym)
+    scale = (lambda v, A: v[:, None] * A) if Y.ndim == 2 else (lambda v, A: v * A)
+    fitted = ym + U @ scale(s2 / (s2 + lam), UtY)
+    coef = Vt.T @ scale(s / (s2 + lam), UtY)
+
+    def predict(X_new):
+        return ym + (np.asarray(X_new, dtype=float) - xm) @ coef
+    return fitted, one_minus_h, predict
+
+
+def loo_rmse(X, y, lam):
+    """Exact leave-one-out RMSE of `ridge_hat` on (X, y)."""
+    fitted, one_minus_h, _ = ridge_hat(X, y, lam)
+    return float(np.sqrt(np.mean(((np.asarray(y, dtype=float) - fitted) / one_minus_h) ** 2)))
+
+
 class WiGS_MAB_Selector:
     """
     Implements a WiGS selector using a Multi-Armed Bandit (MAB) for weight selection. 🤖
@@ -115,6 +164,11 @@ class WiGS_MAB_Selector:
                  credit_horizon: int = 1,
                  forced_opening: bool = True,
                  Seed: int = None,
+                 proxy_label: str = "true",
+                 proxy_eval: str = "loo",
+                 validation_index=None,
+                 impute_draws: int = 5,
+                 impute_neighbors: int = 5,
                  **kwargs):
         
         """
@@ -180,6 +234,14 @@ class WiGS_MAB_Selector:
                     standardized across the arms that round and no (T - t) weight.
                 "same_state_oracle_rank": the same with +1 / 0 / -1 for the arm
                     with the largest / middle / smallest d_k (`centered_ranks`).
+                "same_state_proxy": full information, as "same_state_oracle_std"
+                    (d_k standardized across the arms that round, no weight)
+                    with d_k = error before - error after adding arm k's
+                    candidate to the labelled set, taken without the held-out
+                    test set: the candidate's label from `proxy_label` and the
+                    error on the set from `proxy_eval`, both in closed form
+                    (`ridge_hat`, the learner's own penalty). Ignores
+                    `current_rmse`.
                 Full-information forms choose the arm from earlier rounds'
                 rewards, then credit every arm from the same state, so a round's
                 rewards are used from the next round on, as in the bandit forms.
@@ -207,6 +269,27 @@ class WiGS_MAB_Selector:
                 generator seeded by `Seed`, which leaves the global RNG alone.
             Seed (int, optional): Seeds that tie-break generator; the learning
                 loop passes the run's seed. Unused when forced_opening=True.
+                Also seeds the imputation draws of "same_state_proxy" (a
+                separate generator, so neither touches the global RNG).
+            proxy_label (str, optional): "same_state_proxy" only. The label
+                given to each arm's candidate: "true" (its pool label; uses
+                information no real method has, so runs are ORACLE), "impute"
+                (y ~ N(yhat(x_k), s2(x_k)), yhat the current fit and s2 the
+                mean squared leave-one-out residual of the `impute_neighbors`
+                labelled points nearest x_k in standardized feature space;
+                the drop is averaged over `impute_draws` draws, the same
+                standard-normal draws for every arm in a round) or "plugin"
+                (y = yhat(x_k)). "impute" and "plugin" never read pool labels.
+            proxy_eval (str, optional): "same_state_proxy" only. The error the
+                drop is taken on: "loo", the exact leave-one-out RMSE over the
+                labelled points (the candidate is added to the training set,
+                not to the points scored, so before and after are on the same
+                points); "valid", the RMSE of the fit on the points in
+                `validation_index` (labelled, and in the training set).
+            validation_index (list, optional): Index labels of the validation
+                points in the labelled set; required by proxy_eval="valid".
+            impute_draws (int, optional): Label draws per candidate for "impute".
+            impute_neighbors (int, optional): Nearest labelled points for s2(x_k).
             **kwargs: Accepts and ignores additional keyword arguments for consistency.
         """
 
@@ -233,6 +316,20 @@ class WiGS_MAB_Selector:
             raise ValueError(f"credit_horizon must be >= 1, got {credit_horizon!r}")
         if not forced_opening and reward_form not in _FULL_INFO_FORMS:
             raise ValueError("forced_opening=False needs a full-information reward_form")
+        if reward_form in _PROXY_FORMS:
+            if proxy_label not in PROXY_LABELS or proxy_eval not in PROXY_EVALS:
+                raise ValueError(f"proxy_label must be one of {PROXY_LABELS} and proxy_eval one of "
+                                 f"{PROXY_EVALS}, got {proxy_label!r}, {proxy_eval!r}")
+            if proxy_eval == "valid" and not validation_index:
+                raise ValueError("proxy_eval='valid' needs validation_index")
+        self.proxy_label = proxy_label
+        self.proxy_eval = proxy_eval
+        self.validation_index = None if validation_index is None else list(validation_index)
+        self.impute_draws = int(impute_draws)
+        self.impute_neighbors = int(impute_neighbors)
+        self._impute_rng = np.random.default_rng(None if Seed is None else Seed + 300_000)
+        self._feature_center = None
+        self._feature_scale = None
         self.reward_form = reward_form
         self.reward_baseline = None if reward_baseline is None else np.asarray(reward_baseline, dtype=float)
         self.total_rounds = total_rounds
@@ -299,6 +396,69 @@ class WiGS_MAB_Selector:
         for p in range(max(0, i - self.credit_horizon), i):
             reward = self._resolve(p, i)
             self.final_credits.append({"pull_round": p, "arm": int(self.pull_history[p]), "reward": reward})
+
+    ### Same-state proxy: each arm's error drop without the held-out test set ###
+    def _proxy_drops(self, X_Train, y_Train, X_Candidate, df_Candidate, candidate_ilocs, lam):
+        """
+        d_k for "same_state_proxy": the error on the evaluation set (`proxy_eval`) before less after adding
+        arm k's candidate, with the label from `proxy_label`, to the labelled set. Pool labels are read for
+        proxy_label="true" only.
+
+        Returns:
+            (d, info): d per arm, and the logged pieces (error before, mean error after per arm, and for
+            "impute" the prediction and noise estimate per arm).
+        """
+        X = X_Train.values.astype(float)
+        y = y_Train.values.astype(float)
+        n = len(X)
+        fitted, one_minus_h, predict = ridge_hat(X, y, lam)
+        loo_resid = (y - fitted) / one_minus_h
+        if self.proxy_eval == "loo":
+            rows = np.arange(n)
+            before = float(np.sqrt(np.mean(loo_resid ** 2)))
+        else:
+            rows = X_Train.index.get_indexer(self.validation_index)
+            if (rows < 0).any():
+                raise ValueError("validation points missing from the labelled set")
+            before = float(np.sqrt(np.mean((y[rows] - fitted[rows]) ** 2)))
+
+        info = {}
+        X_cand = X_Candidate.values.astype(float)
+        unique = sorted(set(int(i) for i in candidate_ilocs))
+        Xq = X_cand[unique]
+        if self.proxy_label == "true":
+            Yq = df_Candidate["Y"].values[unique].astype(float)[:, None]
+        else:
+            yhat = predict(Xq)
+            if self.proxy_label == "plugin":
+                Yq = yhat[:, None]
+            else:
+                if self._feature_center is None:
+                    X_all = np.vstack([X, X_cand])
+                    sd = X_all.std(axis=0)
+                    self._feature_center, self._feature_scale = X_all.mean(axis=0), np.where(sd > 0, sd, 1.0)
+                Z = (X - self._feature_center) / self._feature_scale
+                Zq = (Xq - self._feature_center) / self._feature_scale
+                m = min(self.impute_neighbors, n)
+                nearest = np.argpartition(cdist(Zq, Z), m - 1, axis=1)[:, :m]
+                s2 = (loo_resid ** 2)[nearest].mean(axis=1)
+                z = self._impute_rng.standard_normal(self.impute_draws)
+                Yq = yhat[:, None] + np.sqrt(s2)[:, None] * z[None, :]
+                at = [unique.index(int(i)) for i in candidate_ilocs]
+                info.update(impute_yhat_by_arm=yhat[at], impute_s2_by_arm=s2[at])
+
+        after = {}
+        for j, q in enumerate(unique):
+            X_a = np.vstack([X, Xq[j]])
+            Y_a = np.vstack([np.repeat(y[:, None], Yq.shape[1], axis=1), Yq[j][None, :]])
+            fitted_a, one_minus_h_a, _ = ridge_hat(X_a, Y_a, lam)
+            resid = Y_a[rows] - fitted_a[rows]
+            if self.proxy_eval == "loo":
+                resid = resid / one_minus_h_a[rows, None]
+            after[q] = float(np.mean(np.sqrt(np.mean(resid ** 2, axis=0))))
+        after_by_arm = np.array([after[int(i)] for i in candidate_ilocs])
+        info.update(proxy_before=before, proxy_after_by_arm=after_by_arm)
+        return before - after_by_arm, info
 
     ### Reward from the error observed this round ###
     def _form_reward(self, current_rmse):
@@ -467,11 +627,19 @@ class WiGS_MAB_Selector:
             for k, r in enumerate(rewards):
                 self._credit(k, r)
             extra.update(same_state_rmse_by_arm=e_next, same_state_d=d)
+        elif self.reward_form in _PROXY_FORMS:
+            lam = getattr(Model, "regularization", None)
+            if lam is None:
+                raise ValueError("same_state_proxy needs a ridge learner exposing `regularization`")
+            d, info = self._proxy_drops(X_Train, y_Train, X_Candidate, df_Candidate, candidate_ilocs, lam)
+            for k, r in enumerate(standardize(d)):
+                self._credit(k, r)
+            extra.update(proxy_d_by_arm=d, **info)
         elif self.reward_form == "multistep":
             extra["credited_round"] = self.iteration - self.credit_horizon
         if not self.forced_opening:
             extra["ucb_tied"] = ucb_tied
-        if self.reward_form in _VAR_FORMS + _SAME_STATE_FORMS:
+        if self.reward_form in _VAR_FORMS + _SAME_STATE_FORMS + _PROXY_FORMS:
             reward = self._rewards_this_round[arm_to_pull]
 
         ## Log state ##

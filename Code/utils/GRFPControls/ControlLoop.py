@@ -120,7 +120,9 @@ def RunControlIteration(DataFileInput,
                         TrainProportion=0.05,
                         Standardize=False,
                         cv_fallback_to_test=True,
-                        LogFullPoolExclLabeled=False):
+                        LogFullPoolExclLabeled=False,
+                        ValidationProportion=None,
+                        LogSameStateOracle=False):
     """
     Runs one (dataset, seed, selector) control run and returns its logs.
 
@@ -146,6 +148,19 @@ def RunControlIteration(DataFileInput,
         LogFullPoolExclLabeled (bool): Also record the full-pool error on the
             not-yet-labelled points only (FullPoolErrorFunction with
             exclude_labeled=True) as Curves['full_pool_excl']. Off by default.
+        ValidationProportion (float, optional): Label this share of the
+            candidate pool at round 0 (round(share * pool size) points, drawn
+            from a generator seeded by Seed + 400000, so the global stream is
+            untouched) and add it to the labelled set; the selector gets
+            their index labels as `validation_index`. Every selector run with
+            the same seed and share starts from the same labelled set. Off by
+            default.
+        LogSameStateOracle (bool): After each selection, record in the
+            selector's last state the held-out test RMSE after adding each
+            arm's logged candidate, with its pool label, to the labelled set
+            (`oracle_rmse_by_arm`) and the drop from this round's test RMSE
+            (`oracle_d`). Logging only: it runs after `select` returns, and
+            no selector reads it. Off by default.
 
     Returns:
         dict with the test-metric curves and the per-round arm/reward logs.
@@ -176,6 +191,19 @@ def RunControlIteration(DataFileInput,
         df_Train, df_Candidate, df_Test = ControlTrainCandidateSplit(df, CandidateProportion)
     InitialTrainIndices = list(df_Train.index)
 
+    ### Validation set labelled at round 0 (off by default) ###
+    ValidationIndices = []
+    if ValidationProportion:
+        n_valid = int(round(ValidationProportion * len(df_Candidate)))
+        if not 1 <= n_valid < len(df_Candidate):
+            raise ValueError(f"ValidationProportion={ValidationProportion} gives {n_valid} of "
+                             f"{len(df_Candidate)} pool points")
+        pick = np.sort(np.random.default_rng(Seed + 400_000).choice(len(df_Candidate), n_valid, replace=False))
+        df_Valid = df_Candidate.iloc[pick]
+        df_Candidate = df_Candidate.drop(df_Valid.index)
+        df_Train = pd.concat([df_Train, df_Valid])
+        ValidationIndices = list(df_Valid.index)
+
     ### Initialize Model ###
     ModelClass = _MODELS[ModelType]
     model_cfg = {"regularization": regularization}
@@ -191,6 +219,8 @@ def RunControlIteration(DataFileInput,
     sel_cfg = dict(selector_params)
     sel_cfg.setdefault("Seed", Seed)
     sel_cfg.setdefault("initial_candidate_size", len(df_Candidate))
+    if ValidationIndices:
+        sel_cfg.setdefault("validation_index", ValidationIndices)
     sig = inspect.signature(SelectorClass.__init__)
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
         selector_init_args = sel_cfg
@@ -291,6 +321,14 @@ def RunControlIteration(DataFileInput,
                                                    current_rmse=current_cv_rmse,
                                                    **select_kwargs)
 
+        ## 6b. ORACLE logging after the choice (off by default) ##
+        if LogSameStateOracle:
+            state = selector_model.state_history[-1]
+            e_next = np.asarray(same_state_eval_for(df_Train, df_Candidate)(state["candidates_by_arm"]),
+                                dtype=float)
+            state["oracle_rmse_by_arm"] = e_next
+            state["oracle_d"] = both['test']['RMSE'] - e_next
+
         ## 7. Query ##
         QueryObservationIndex = SelectorFuncOutput["IndexRecommendation"]
         if len(QueryObservationIndex) == 0:
@@ -345,6 +383,7 @@ def RunControlIteration(DataFileInput,
         "cv_history": cv_history,
         "SelectedObservationHistory": SelectedObservationHistory,
         "InitialTrainIndices": InitialTrainIndices,
+        "ValidationIndices": ValidationIndices,
         "n_test": len(df_Test),
         "n_initial_train": len(InitialTrainIndices),
         "n_rounds": len(Curves['test']["RMSE"]),
