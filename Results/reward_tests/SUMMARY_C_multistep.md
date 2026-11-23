@@ -147,7 +147,7 @@ Most-pulled arm per seed = argmax of final pulls; the last row counts datasets w
 
 ## Leader after the opening
 
-Leader at round t = argmax of the arm means logged at round t (ties to the lower weight). Cell: share of seeds whose most-pulled arm is the leader at the first round whose logged means include the credit for every pull of rounds 0-2 / median over seeds of the last round at which the leader changed. That round is 2 when a pull is credited in its own round and 2 + k when the credit arrives k rounds later (multistep_k; k = 1 for drop_rem); the last row gives it. Under delayed credit, arms not yet credited have mean 0.
+Leader at round t = argmax of the arm means logged at round t (ties to the lower weight). Cell: share of seeds whose most-pulled arm is the leader at the first round whose logged means include the credit for every pull of rounds 0 to K - 1 (K arms; rounds 0-2 with three) / median over seeds of the last round at which the leader changed. That round is K - 1 when a pull is credited in its own round and K - 1 + k when the credit arrives k rounds later (multistep_k; k = 1 for drop_rem); the last row gives it. Under delayed credit, arms not yet credited have mean 0.
 
 | Dataset | multistep_k1 (ORACLE) | multistep_k5 (ORACLE) | multistep_k10 (ORACLE) | multistep_k25 (ORACLE) |
 |---|---|---|---|---|
