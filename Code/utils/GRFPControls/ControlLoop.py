@@ -122,7 +122,8 @@ def RunControlIteration(DataFileInput,
                         cv_fallback_to_test=True,
                         LogFullPoolExclLabeled=False,
                         ValidationProportion=None,
-                        LogSameStateOracle=False):
+                        LogSameStateOracle=False,
+                        HoldoutProportion=None):
     """
     Runs one (dataset, seed, selector) control run and returns its logs.
 
@@ -161,6 +162,17 @@ def RunControlIteration(DataFileInput,
             (`oracle_rmse_by_arm`) and the drop from this round's test RMSE
             (`oracle_d`). Logging only: it runs after `select` returns, and
             no selector reads it. Off by default.
+        HoldoutProportion (float, optional): Label this share of the
+            candidate pool at round 0 (round(share * pool size) points, the
+            first of a permutation of the pool drawn from a generator seeded
+            by Seed + 500000, so the global stream is untouched and a smaller
+            share's points are among a larger share's) and hold it out: it
+            leaves the pool, never enters the labelled set, and is passed to
+            the selector as `holdout_data` (features and label) for scoring
+            only. Every round checks that no held-out point is in the
+            labelled set or the pool. The initial labelled set is the one
+            without it. Not combinable with ValidationProportion. Off by
+            default.
 
     Returns:
         dict with the test-metric curves and the per-round arm/reward logs.
@@ -204,6 +216,21 @@ def RunControlIteration(DataFileInput,
         df_Train = pd.concat([df_Train, df_Valid])
         ValidationIndices = list(df_Valid.index)
 
+    ### Held-out evaluation set labelled at round 0 (off by default) ###
+    HoldoutIndices = []
+    HoldoutRoundsChecked = 0
+    if HoldoutProportion:
+        if ValidationProportion:
+            raise ValueError("HoldoutProportion and ValidationProportion cannot both be set")
+        n_hold = int(round(HoldoutProportion * len(df_Candidate)))
+        if not 1 <= n_hold < len(df_Candidate):
+            raise ValueError(f"HoldoutProportion={HoldoutProportion} gives {n_hold} of "
+                             f"{len(df_Candidate)} pool points")
+        pick = np.sort(np.random.default_rng(Seed + 500_000).permutation(len(df_Candidate))[:n_hold])
+        df_Holdout = df_Candidate.iloc[pick]
+        df_Candidate = df_Candidate.drop(df_Holdout.index)
+        HoldoutIndices = list(df_Holdout.index)
+
     ### Initialize Model ###
     ModelClass = _MODELS[ModelType]
     model_cfg = {"regularization": regularization}
@@ -221,6 +248,8 @@ def RunControlIteration(DataFileInput,
     sel_cfg.setdefault("initial_candidate_size", len(df_Candidate))
     if ValidationIndices:
         sel_cfg.setdefault("validation_index", ValidationIndices)
+    if HoldoutIndices:
+        sel_cfg.setdefault("holdout_data", df_Holdout)
     sig = inspect.signature(SelectorClass.__init__)
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
         selector_init_args = sel_cfg
@@ -259,6 +288,12 @@ def RunControlIteration(DataFileInput,
     ### Algorithm ###
     i = 0
     while True:
+
+        ## 0. Held-out points in neither the labelled set nor the pool (held-out runs only) ##
+        if HoldoutIndices:
+            if df_Train.index.isin(HoldoutIndices).any() or df_Candidate.index.isin(HoldoutIndices).any():
+                raise RuntimeError(f"round {i}: held-out points in the labelled set or the pool")
+            HoldoutRoundsChecked += 1
 
         ## 1. Features / target of current training set ##
         X_train_df, y_train_series = get_features_and_target(df=df_Train, target_column_name="Y")
@@ -384,6 +419,8 @@ def RunControlIteration(DataFileInput,
         "SelectedObservationHistory": SelectedObservationHistory,
         "InitialTrainIndices": InitialTrainIndices,
         "ValidationIndices": ValidationIndices,
+        "HoldoutIndices": HoldoutIndices,
+        "HoldoutRoundsChecked": HoldoutRoundsChecked,
         "n_test": len(df_Test),
         "n_initial_train": len(InitialTrainIndices),
         "n_rounds": len(Curves['test']["RMSE"]),

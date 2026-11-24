@@ -15,7 +15,7 @@ _SAME_STATE_FORMS = ("same_state_oracle", "same_state_oracle_raw", "same_state_o
 # Same-state comparison with the per-arm error drop estimated without the held-out test set.
 _PROXY_FORMS = ("same_state_proxy",)
 PROXY_LABELS = ("true", "impute", "plugin")
-PROXY_EVALS = ("loo", "valid")
+PROXY_EVALS = ("loo", "valid", "holdout")
 # Every arm is credited every round; counts are rewards received, equal across arms.
 _FULL_INFO_FORMS = ("var_collapse_ss", "var_collapse_rel_ss") + _SAME_STATE_FORMS + _PROXY_FORMS
 REWARD_FORMS = _PREVIOUS_PULL_FORMS + _VAR_FORMS + _SAME_STATE_FORMS + ("multistep",) + _PROXY_FORMS
@@ -169,6 +169,7 @@ class WiGS_MAB_Selector:
                  validation_index=None,
                  impute_draws: int = 5,
                  impute_neighbors: int = 5,
+                 holdout_data=None,
                  **kwargs):
         
         """
@@ -285,11 +286,16 @@ class WiGS_MAB_Selector:
                 labelled points (the candidate is added to the training set,
                 not to the points scored, so before and after are on the same
                 points); "valid", the RMSE of the fit on the points in
-                `validation_index` (labelled, and in the training set).
+                `validation_index` (labelled, and in the training set);
+                "holdout", the RMSE on `holdout_data`, labelled points in
+                neither the labelled set nor the pool (the fit before and the
+                refits after use the labelled set only).
             validation_index (list, optional): Index labels of the validation
                 points in the labelled set; required by proxy_eval="valid".
             impute_draws (int, optional): Label draws per candidate for "impute".
             impute_neighbors (int, optional): Nearest labelled points for s2(x_k).
+            holdout_data (pd.DataFrame, optional): Features and "Y" of the
+                held-out points; required by proxy_eval="holdout".
             **kwargs: Accepts and ignores additional keyword arguments for consistency.
         """
 
@@ -322,9 +328,13 @@ class WiGS_MAB_Selector:
                                  f"{PROXY_EVALS}, got {proxy_label!r}, {proxy_eval!r}")
             if proxy_eval == "valid" and not validation_index:
                 raise ValueError("proxy_eval='valid' needs validation_index")
+            if proxy_eval == "holdout" and (holdout_data is None or len(holdout_data) == 0):
+                raise ValueError("proxy_eval='holdout' needs holdout_data")
         self.proxy_label = proxy_label
         self.proxy_eval = proxy_eval
         self.validation_index = None if validation_index is None else list(validation_index)
+        self.holdout_data = holdout_data
+        self._holdout_Xy = None
         self.impute_draws = int(impute_draws)
         self.impute_neighbors = int(impute_neighbors)
         self._impute_rng = np.random.default_rng(None if Seed is None else Seed + 300_000)
@@ -416,11 +426,22 @@ class WiGS_MAB_Selector:
         if self.proxy_eval == "loo":
             rows = np.arange(n)
             before = float(np.sqrt(np.mean(loo_resid ** 2)))
-        else:
+        elif self.proxy_eval == "valid":
             rows = X_Train.index.get_indexer(self.validation_index)
             if (rows < 0).any():
                 raise ValueError("validation points missing from the labelled set")
             before = float(np.sqrt(np.mean((y[rows] - fitted[rows]) ** 2)))
+        else:
+            if self._holdout_Xy is None:
+                Xh_df, yh_s = get_features_and_target(df=self.holdout_data, target_column_name="Y")
+                if list(Xh_df.columns) != list(X_Train.columns):
+                    raise ValueError("held-out features do not match the labelled set's")
+                self._holdout_Xy = (Xh_df.values.astype(float), yh_s.values.astype(float))
+            Xh, yh = self._holdout_Xy
+            held = self.holdout_data.index
+            if X_Train.index.isin(held).any() or X_Candidate.index.isin(held).any():
+                raise ValueError("held-out points in the labelled set or the pool")
+            before = float(np.sqrt(np.mean((yh - predict(Xh)) ** 2)))
 
         info = {}
         X_cand = X_Candidate.values.astype(float)
@@ -451,10 +472,13 @@ class WiGS_MAB_Selector:
         for j, q in enumerate(unique):
             X_a = np.vstack([X, Xq[j]])
             Y_a = np.vstack([np.repeat(y[:, None], Yq.shape[1], axis=1), Yq[j][None, :]])
-            fitted_a, one_minus_h_a, _ = ridge_hat(X_a, Y_a, lam)
-            resid = Y_a[rows] - fitted_a[rows]
-            if self.proxy_eval == "loo":
-                resid = resid / one_minus_h_a[rows, None]
+            fitted_a, one_minus_h_a, predict_a = ridge_hat(X_a, Y_a, lam)
+            if self.proxy_eval == "holdout":
+                resid = yh[:, None] - predict_a(Xh)
+            else:
+                resid = Y_a[rows] - fitted_a[rows]
+                if self.proxy_eval == "loo":
+                    resid = resid / one_minus_h_a[rows, None]
             after[q] = float(np.mean(np.sqrt(np.mean(resid ** 2, axis=0))))
         after_by_arm = np.array([after[int(i)] for i in candidate_ilocs])
         info.update(proxy_before=before, proxy_after_by_arm=after_by_arm)

@@ -75,3 +75,7 @@ Results/reward_tests/raw/
 # Label-free same-state per-run pickles; the SMOKE_/SUMMARY_ tables beside
 # them stay tracked.
 Results/label_free/raw/
+
+# Held-out evaluation set per-run pickles; the SMOKE_/SUMMARY_ tables beside
+# them stay tracked.
+Results/heldout/raw/
