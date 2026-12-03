@@ -14,8 +14,10 @@ _SAME_STATE_FORMS = ("same_state_oracle", "same_state_oracle_raw", "same_state_o
                      "same_state_oracle_rank")
 # Same-state comparison with the per-arm error drop estimated without the held-out test set.
 _PROXY_FORMS = ("same_state_proxy",)
-PROXY_LABELS = ("true", "impute", "plugin")
-PROXY_EVALS = ("loo", "valid", "holdout")
+PROXY_LABELS = ("true", "impute", "plugin", "boot", "full")
+PROXY_EVALS = ("loo", "valid", "holdout", "iw", "rand")
+# How the query is taken once the arm is chosen (full-information forms only).
+QUERY_MODES = ("argmax", "softmax", "eps")
 # Every arm is credited every round; counts are rewards received, equal across arms.
 _FULL_INFO_FORMS = ("var_collapse_ss", "var_collapse_rel_ss") + _SAME_STATE_FORMS + _PROXY_FORMS
 REWARD_FORMS = _PREVIOUS_PULL_FORMS + _VAR_FORMS + _SAME_STATE_FORMS + ("multistep",) + _PROXY_FORMS
@@ -170,6 +172,11 @@ class WiGS_MAB_Selector:
                  impute_draws: int = 5,
                  impute_neighbors: int = 5,
                  holdout_data=None,
+                 query_mode: str = "argmax",
+                 query_tau: float = 1.0,
+                 query_eps: float = 0.1,
+                 boot_draws: int = 10,
+                 full_every: int = 10,
                  **kwargs):
         
         """
@@ -296,6 +303,34 @@ class WiGS_MAB_Selector:
             impute_neighbors (int, optional): Nearest labelled points for s2(x_k).
             holdout_data (pd.DataFrame, optional): Features and "Y" of the
                 held-out points; required by proxy_eval="holdout".
+                Further "same_state_proxy" options:
+                proxy_label="boot": the candidate's labels are the predictions
+                    at it of `boot_draws` ridge fits on bootstrap resamples of
+                    the labelled set (seeded by Seed + 700000); the drop is
+                    averaged over them, each from the main model refit.
+                proxy_label="full": every `full_every`-th round (rounds 0,
+                    full_every, ...) all distinct arm candidates are labelled,
+                    scored with their pool labels, credited and all added to
+                    the labelled set; other rounds score and credit nothing.
+                proxy_eval="iw": importance-weighted LOO RMSE over the
+                    labelled points, sqrt(sum w_i e_i^2 / sum w_i), with
+                    w_i = 1 / (pool size when queried * q_i), q_i the query's
+                    draw probability (initial points: w_i = 1). Needs
+                    query_mode="softmax".
+                proxy_eval="rand": LOO RMSE over the initial points and the
+                    points drawn at random on eps rounds. Needs
+                    query_mode="eps".
+            query_mode (str, optional): Full-information forms only. "argmax"
+                (default) queries the pulled arm's candidate. "softmax" draws
+                the query from the pool with probability proportional to
+                exp(z / query_tau), z the pulled arm's WiGS score standardized
+                across the pool. "eps" queries a uniform draw from the pool
+                with probability query_eps, else the pulled arm's candidate;
+                every arm is scored and credited on such rounds as usual.
+                Draws from a generator seeded by Seed + 600000.
+            query_tau, query_eps (float, optional): See `query_mode`.
+            boot_draws (int, optional): Bootstrap fits for proxy_label="boot".
+            full_every (int, optional): Spacing of proxy_label="full" rounds.
             **kwargs: Accepts and ignores additional keyword arguments for consistency.
         """
 
@@ -330,6 +365,28 @@ class WiGS_MAB_Selector:
                 raise ValueError("proxy_eval='valid' needs validation_index")
             if proxy_eval == "holdout" and (holdout_data is None or len(holdout_data) == 0):
                 raise ValueError("proxy_eval='holdout' needs holdout_data")
+            if proxy_eval == "iw" and query_mode != "softmax":
+                raise ValueError("proxy_eval='iw' needs query_mode='softmax'")
+            if proxy_eval == "rand" and query_mode != "eps":
+                raise ValueError("proxy_eval='rand' needs query_mode='eps'")
+            if proxy_label == "full" and proxy_eval not in ("iw", "rand"):
+                raise ValueError("proxy_label='full' is implemented for proxy_eval 'iw' and 'rand'")
+        if query_mode not in QUERY_MODES:
+            raise ValueError(f"query_mode must be one of {QUERY_MODES}, got {query_mode!r}")
+        if query_mode != "argmax" and reward_form not in _FULL_INFO_FORMS:
+            raise ValueError("query_mode other than 'argmax' needs a full-information reward_form")
+        self.query_mode = query_mode
+        self.query_tau = float(query_tau)
+        self.query_eps = float(query_eps)
+        self.boot_draws = int(boot_draws)
+        self.full_every = int(full_every)
+        self._query_rng = np.random.default_rng(None if Seed is None else Seed + 600_000)
+        self._boot_rng = np.random.default_rng(None if Seed is None else Seed + 700_000)
+        self._iw_weight = {}
+        self._eval_points = set()
+        self._started = False
+        self._v5 = (query_mode != "argmax" or (reward_form in _PROXY_FORMS
+                                                and (proxy_eval in ("iw", "rand") or proxy_label in ("boot", "full"))))
         self.proxy_label = proxy_label
         self.proxy_eval = proxy_eval
         self.validation_index = None if validation_index is None else list(validation_index)
@@ -431,6 +488,15 @@ class WiGS_MAB_Selector:
             if (rows < 0).any():
                 raise ValueError("validation points missing from the labelled set")
             before = float(np.sqrt(np.mean((y[rows] - fitted[rows]) ** 2)))
+        elif self.proxy_eval == "iw":
+            rows = np.arange(n)
+            wts = np.array([self._iw_weight[i] for i in X_Train.index], dtype=float)
+            before = float(np.sqrt(np.sum(wts * loo_resid ** 2) / wts.sum()))
+        elif self.proxy_eval == "rand":
+            rows = X_Train.index.get_indexer(list(self._eval_points))
+            if (rows < 0).any():
+                raise ValueError("evaluation points missing from the labelled set")
+            before = float(np.sqrt(np.mean(loo_resid[rows] ** 2)))
         else:
             if self._holdout_Xy is None:
                 Xh_df, yh_s = get_features_and_target(df=self.holdout_data, target_column_name="Y")
@@ -447,8 +513,13 @@ class WiGS_MAB_Selector:
         X_cand = X_Candidate.values.astype(float)
         unique = sorted(set(int(i) for i in candidate_ilocs))
         Xq = X_cand[unique]
-        if self.proxy_label == "true":
+        if self.proxy_label in ("true", "full"):
             Yq = df_Candidate["Y"].values[unique].astype(float)[:, None]
+        elif self.proxy_label == "boot":
+            draws = self._boot_rng.integers(0, n, size=(self.boot_draws, n))
+            Yq = np.column_stack([ridge_hat(X[b], y[b], lam)[2](Xq) for b in draws])
+            at = [unique.index(int(i)) for i in candidate_ilocs]
+            info.update(boot_mean_by_arm=Yq.mean(axis=1)[at], boot_sd_by_arm=Yq.std(axis=1)[at])
         else:
             yhat = predict(Xq)
             if self.proxy_label == "plugin":
@@ -477,9 +548,12 @@ class WiGS_MAB_Selector:
                 resid = yh[:, None] - predict_a(Xh)
             else:
                 resid = Y_a[rows] - fitted_a[rows]
-                if self.proxy_eval == "loo":
+                if self.proxy_eval in ("loo", "iw", "rand"):
                     resid = resid / one_minus_h_a[rows, None]
-            after[q] = float(np.mean(np.sqrt(np.mean(resid ** 2, axis=0))))
+            if self.proxy_eval == "iw":
+                after[q] = float(np.mean(np.sqrt((wts[:, None] * resid ** 2).sum(axis=0) / wts.sum())))
+            else:
+                after[q] = float(np.mean(np.sqrt(np.mean(resid ** 2, axis=0))))
         after_by_arm = np.array([after[int(i)] for i in candidate_ilocs])
         info.update(proxy_before=before, proxy_after_by_arm=after_by_arm)
         return before - after_by_arm, info
@@ -558,6 +632,12 @@ class WiGS_MAB_Selector:
         
         X_Candidate, _ = get_features_and_target(df=df_Candidate, target_column_name="Y")
         X_Train, y_Train = get_features_and_target(df=df_Train, target_column_name="Y")
+        if self._v5 and not self._started:
+            # The initial labelled set: weight 1 (a uniform draw) and an evaluation point for "rand".
+            self._started = True
+            for idx in df_Train.index:
+                self._iw_weight[idx] = 1.0
+                self._eval_points.add(idx)
         d_nmX = cdist(X_Candidate.values, X_Train.values, metric='euclidean')
         Predictions = Model.predict(X_Candidate)
         d_nmY = cdist(Predictions.reshape(-1, 1), y_Train.values.reshape(-1, 1), metric='euclidean')
@@ -600,11 +680,15 @@ class WiGS_MAB_Selector:
         # Every arm's candidate is computed, not only the pulled one's, so the
         # state log records what each arm would have queried this round.
         candidate_ilocs = []
+        arm_scores = []
         for arm_w_x in self.arms:
             score_matrix = (arm_w_x * d_prime_nmX) + ((1.0 - arm_w_x) * d_prime_nmY)
             final_scores = score_matrix.min(axis=1)
             candidate_ilocs.append(np.argmax(final_scores))
+            arm_scores.append(final_scores)
         best_candidate_iloc = candidate_ilocs[arm_to_pull]
+        full_round = (self.reward_form in _PROXY_FORMS and self.proxy_label == "full"
+                      and self.iteration % self.full_every == 0)
         if self.reward_form == "multistep":
             self.pull_history.append(arm_to_pull)
 
@@ -655,9 +739,14 @@ class WiGS_MAB_Selector:
             lam = getattr(Model, "regularization", None)
             if lam is None:
                 raise ValueError("same_state_proxy needs a ridge learner exposing `regularization`")
-            d, info = self._proxy_drops(X_Train, y_Train, X_Candidate, df_Candidate, candidate_ilocs, lam)
-            for k, r in enumerate(standardize(d)):
-                self._credit(k, r)
+            if self.proxy_label == "full" and not full_round:
+                # Between full-label rounds nothing is scored or credited.
+                d = np.full(len(self.arms), np.nan)
+                info = {"proxy_before": np.nan, "proxy_after_by_arm": np.full(len(self.arms), np.nan)}
+            else:
+                d, info = self._proxy_drops(X_Train, y_Train, X_Candidate, df_Candidate, candidate_ilocs, lam)
+                for k, r in enumerate(standardize(d)):
+                    self._credit(k, r)
             extra.update(proxy_d_by_arm=d, **info)
         elif self.reward_form == "multistep":
             extra["credited_round"] = self.iteration - self.credit_horizon
@@ -665,6 +754,46 @@ class WiGS_MAB_Selector:
             extra["ucb_tied"] = ucb_tied
         if self.reward_form in _VAR_FORMS + _SAME_STATE_FORMS + _PROXY_FORMS:
             reward = self._rewards_this_round[arm_to_pull]
+
+        ## Query: the pulled arm's candidate, a draw (query_mode), or every candidate on a full-label round ##
+        query_ilocs = [best_candidate_iloc]
+        if self._v5:
+            K, n_pool = len(self.arms), len(df_Candidate)
+            qs, eps_round = [np.nan], False
+
+            def draw_probs(s):
+                z = (s - s.mean()) / (s.std() if s.std() > 0 else 1.0)
+                e = np.exp((z - z.max()) / self.query_tau)
+                return e / e.sum()
+            if full_round:
+                query_ilocs = sorted(set(int(i) for i in candidate_ilocs))
+                qs = [np.nan] * len(query_ilocs)
+                if self.query_mode == "softmax":
+                    P = [draw_probs(s) for s in arm_scores]
+                    qs = [float(np.mean([P[k][i] for k in range(K) if candidate_ilocs[k] == i])) for i in query_ilocs]
+            elif self.query_mode == "softmax":
+                p = draw_probs(arm_scores[arm_to_pull])
+                i = int(self._query_rng.choice(n_pool, p=p))
+                query_ilocs, qs = [i], [float(p[i])]
+            elif self.query_mode == "eps" and self._query_rng.random() < self.query_eps:
+                query_ilocs, eps_round = [int(self._query_rng.integers(n_pool))], True
+            # Evaluation-set diagnostics at this round's state, before its queries join the labelled set.
+            w = np.array([self._iw_weight.get(i, np.nan) for i in df_Train.index], dtype=float)
+            queried = [df_Candidate.index[i] for i in query_ilocs]
+            pad = lambda v: np.array(list(v) + [np.nan] * (K - len(v)), dtype=float)  # noqa: E731
+            v5_state = {
+                "full_round": full_round, "eps_round": eps_round, "pool_size": n_pool,
+                "n_labelled": len(df_Train), "n_queried": len(queried),
+                "queried": pad(queried), "queried_q": pad(qs),
+                "iw_max_w": float(np.max(w) / np.sum(w)) if self.query_mode == "softmax" else np.nan,
+                "iw_ess": float(np.sum(w) ** 2 / np.sum(w ** 2)) if self.query_mode == "softmax" else np.nan,
+                "n_eval": len(self._eval_points),
+            }
+            if self.query_mode == "softmax":
+                for idx, qq in zip(queried, qs):
+                    self._iw_weight[idx] = 1.0 / (n_pool * qq)
+            if eps_round:
+                self._eval_points.add(queried[0])
 
         ## Log state ##
         state = {
@@ -687,8 +816,12 @@ class WiGS_MAB_Selector:
                 "candidates_distinct": len(set(candidate_ilocs)) == len(self.arms),
                 **extra,
             })
+        if self._v5:
+            state.update(v5_state)
         self.state_history.append(state)
         self.iteration += 1
 
+        if self._v5:
+            return {"IndexRecommendation": [float(df_Candidate.index[i]) for i in query_ilocs], "w_x": w_x}
         IndexRecommendation = df_Candidate.iloc[[best_candidate_iloc]].index[0]
         return {"IndexRecommendation": [float(IndexRecommendation)], "w_x": w_x}

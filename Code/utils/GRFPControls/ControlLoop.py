@@ -123,7 +123,8 @@ def RunControlIteration(DataFileInput,
                         LogFullPoolExclLabeled=False,
                         ValidationProportion=None,
                         LogSameStateOracle=False,
-                        HoldoutProportion=None):
+                        HoldoutProportion=None,
+                        AssertNoTestAccess=False):
     """
     Runs one (dataset, seed, selector) control run and returns its logs.
 
@@ -173,6 +174,12 @@ def RunControlIteration(DataFileInput,
             labelled set or the pool. The initial labelled set is the one
             without it. Not combinable with ValidationProportion. Off by
             default.
+        AssertNoTestAccess (bool): Stop the run if the selector's path reads
+            the test set (the test RMSE passed as its reward, or a test-set
+            refit asked for by `select`). The reads are always counted in
+            the output's `TestReads` (selector path and oracle logging, which
+            is separate); the flag only makes a selector-path read an error.
+            Off by default.
 
     Returns:
         dict with the test-metric curves and the per-round arm/reward logs.
@@ -260,9 +267,17 @@ def RunControlIteration(DataFileInput,
     # Diagnostic only: reward from the held-out test RMSE instead of CV.
     oracle_reward = getattr(selector_model, "reward_source", "cv") == "test_oracle"
 
-    def same_state_eval_for(df_Train, df_Candidate):
+    TestReads = {"selector": 0, "oracle_log": 0}
+
+    def count_test_read(path, n=1):
+        TestReads[path] += n
+        if path == "selector" and AssertNoTestAccess:
+            raise RuntimeError("the selector's path read the test set (AssertNoTestAccess)")
+
+    def same_state_eval_for(df_Train, df_Candidate, path="selector"):
         """ORACLE: test RMSE after adding each candidate, with its pool label, to the labelled set."""
         def evaluate(index_labels):
+            count_test_read(path, len(index_labels))
             rmse = []
             for idx in index_labels:
                 X_df, y_series = get_features_and_target(
@@ -283,6 +298,7 @@ def RunControlIteration(DataFileInput,
                        + (('full_pool_excl',) if LogFullPoolExclLabeled else ())}
     ArmLog = []
     SelectedObservationHistory = []
+    LabelsPerRound = []
     cv_history = []
 
     ### Algorithm ###
@@ -325,6 +341,7 @@ def RunControlIteration(DataFileInput,
 
         ## 4. CV error (the bandit's reward signal -- unchanged) ##
         if oracle_reward:
+            count_test_read("selector")
             current_cv_rmse = both['test']['RMSE']
         elif needs_reward:
             sklearn_model = predictor_model.model
@@ -359,7 +376,7 @@ def RunControlIteration(DataFileInput,
         ## 6b. ORACLE logging after the choice (off by default) ##
         if LogSameStateOracle:
             state = selector_model.state_history[-1]
-            e_next = np.asarray(same_state_eval_for(df_Train, df_Candidate)(state["candidates_by_arm"]),
+            e_next = np.asarray(same_state_eval_for(df_Train, df_Candidate, "oracle_log")(state["candidates_by_arm"]),
                                 dtype=float)
             state["oracle_rmse_by_arm"] = e_next
             state["oracle_d"] = both['test']['RMSE'] - e_next
@@ -369,7 +386,8 @@ def RunControlIteration(DataFileInput,
         if len(QueryObservationIndex) == 0:
             break
         QueryObservation = df_Candidate.loc[QueryObservationIndex]
-        SelectedObservationHistory.append(QueryObservationIndex[0])
+        SelectedObservationHistory.extend(QueryObservationIndex)
+        LabelsPerRound.append(len(QueryObservationIndex))
 
         ## 8. Arm / reward instrumentation ##
         arm_values = getattr(selector_model, "arm_values", None)
@@ -421,6 +439,8 @@ def RunControlIteration(DataFileInput,
         "ValidationIndices": ValidationIndices,
         "HoldoutIndices": HoldoutIndices,
         "HoldoutRoundsChecked": HoldoutRoundsChecked,
+        "LabelsPerRound": LabelsPerRound,
+        "TestReads": TestReads,
         "n_test": len(df_Test),
         "n_initial_train": len(InitialTrainIndices),
         "n_rounds": len(Curves['test']["RMSE"]),
