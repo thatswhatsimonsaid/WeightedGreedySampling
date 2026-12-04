@@ -304,6 +304,23 @@ def diagnostics_section(by, present, labels, pool):
     return out
 
 
+# Logged fields no table here reads; dropped on load so a full sweep (~2.6 GB of
+# pickles) fits in memory. The pickles on disk are not changed.
+UNUSED_STATE = ("boot_mean_by_arm", "boot_sd_by_arm", "bonus", "credit_counts", "proxy_after_by_arm", "w_x",
+                "sigma_hat", "reward", "proxy_before", "current_rmse", "cv_was_nan", "ucb_tied")
+
+
+def load_slim(path):
+    with open(path, "rb") as fh:
+        r = pickle.load(fh)
+    for k in UNUSED_STATE:
+        r["state"].pop(k, None)
+    for k in ("selected", "run_kwargs"):
+        r.pop(k, None)
+    r["curves"] = {"test": r["curves"]["test"]}
+    return r
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=os.path.dirname(os.getcwd()))
@@ -314,8 +331,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     runs = []
     for p in glob.glob(os.path.join(raw, "*", "*.pkl")):
-        with open(p, "rb") as fh:
-            runs.append(pickle.load(fh))
+        runs.append(load_slim(p))
     if not runs:
         raise SystemExit("no v5 runs")
     labels = [P5.label(v) for v in P5.VARIANTS if any(r["run"] == v for r in runs)]
@@ -331,8 +347,7 @@ def main():
             p = RT.out_path(RT.default_out(), d, "same_state_oracle_std", s, FIVE)
             if not os.path.exists(p):
                 raise SystemExit(f"{d} seed {s}: no ss_true_test run at {p}")
-            with open(p, "rb") as fh:
-                oracle[(d, s)] = pickle.load(fh)
+            oracle[(d, s)] = load_slim(p)
     curves, _ = load(args.root, v2_out("v2"))
     comp = {k: v for k, v in curves.items() if k[0] in seeds and k[2] in seeds[k[0]] and k[1] in COMPARATORS}
     comp.update({(d, ORACLE, s): r["curves"]["test"] for (d, s), r in oracle.items()})
