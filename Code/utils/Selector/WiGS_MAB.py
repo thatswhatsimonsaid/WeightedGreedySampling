@@ -15,7 +15,7 @@ _SAME_STATE_FORMS = ("same_state_oracle", "same_state_oracle_raw", "same_state_o
 # Same-state comparison with the per-arm error drop estimated without the held-out test set.
 _PROXY_FORMS = ("same_state_proxy",)
 PROXY_LABELS = ("true", "impute", "plugin", "boot", "full")
-PROXY_EVALS = ("loo", "valid", "holdout", "iw", "rand")
+PROXY_EVALS = ("loo", "valid", "holdout", "iw", "rand", "test")
 # How the query is taken once the arm is chosen (full-information forms only).
 QUERY_MODES = ("argmax", "softmax", "eps")
 # Every arm is credited every round; counts are rewards received, equal across arms.
@@ -329,6 +329,19 @@ class WiGS_MAB_Selector:
                 every arm is scored and credited on such rounds as usual.
                 Draws from a generator seeded by Seed + 600000.
             query_tau, query_eps (float, optional): See `query_mode`.
+                proxy_eval="test" (ORACLE evaluation set): the held-out test
+                    RMSE, before = this round's (needs reward_source=
+                    "test_oracle"), after = the learning loop's refit with the
+                    candidate and its label (`label_eval`), averaged over the
+                    label draws. Forest learner only.
+                A random-forest learner (`is_forest`, GRFPControls/
+                ForestPredictor.py) is handled by `_proxy_drops_forest`:
+                "boot" labels are the predictions at the candidate of
+                `boot_draws` of its trees (drawn without replacement each round,
+                seeded by Seed + 700000, the same trees for every arm); "impute"
+                takes s2 from out-of-bag residuals; "loo", "iw" and "rand" use
+                out-of-bag predictions in place of leave-one-out ones, before
+                (the current fit) and after (a refit with the candidate).
             boot_draws (int, optional): Bootstrap fits for proxy_label="boot".
             full_every (int, optional): Spacing of proxy_label="full" rounds.
             **kwargs: Accepts and ignores additional keyword arguments for consistency.
@@ -369,6 +382,8 @@ class WiGS_MAB_Selector:
                 raise ValueError("proxy_eval='iw' needs query_mode='softmax'")
             if proxy_eval == "rand" and query_mode != "eps":
                 raise ValueError("proxy_eval='rand' needs query_mode='eps'")
+            if proxy_eval == "test" and reward_source != "test_oracle":
+                raise ValueError("proxy_eval='test' needs reward_source='test_oracle'")
             if proxy_label == "full" and proxy_eval not in ("iw", "rand"):
                 raise ValueError("proxy_label='full' is implemented for proxy_eval 'iw' and 'rand'")
         if query_mode not in QUERY_MODES:
@@ -404,6 +419,7 @@ class WiGS_MAB_Selector:
         self.forced_opening = bool(forced_opening)
         self._tie_rng = np.random.default_rng(None if Seed is None else Seed + 200_000)
         self.needs_same_state_eval = reward_form in _SAME_STATE_FORMS
+        self.needs_label_eval = reward_form in _PROXY_FORMS and proxy_eval == "test"
         
         # MAB state variables
         self.arm_counts = np.zeros(len(self.arms))
@@ -558,6 +574,97 @@ class WiGS_MAB_Selector:
         info.update(proxy_before=before, proxy_after_by_arm=after_by_arm)
         return before - after_by_arm, info
 
+    ### Same-state proxy with a random-forest learner ###
+    def _proxy_drops_forest(self, X_Train, y_Train, X_Candidate, df_Candidate, candidate_ilocs, Model,
+                            current_rmse, label_eval):
+        """
+        d_k for "same_state_proxy" when the learner is a random forest (see the class docstring): the error on the
+        evaluation set before less after adding arm k's candidate with its label, averaged over the label draws.
+        Out-of-bag errors are taken, per draw, on the evaluation points that have an out-of-bag prediction both
+        before and after. Pool labels are read for proxy_label="true" only.
+        """
+        if (self.proxy_label not in ("true", "impute", "plugin", "boot")
+                or self.proxy_eval not in ("test", "loo", "iw", "rand")):
+            raise ValueError(f"the forest proxy supports labels true/impute/plugin/boot and evaluation sets "
+                             f"test/loo/iw/rand, got {self.proxy_label!r}, {self.proxy_eval!r}")
+        from utils.GRFPControls.ForestPredictor import oob  # lazy: the selector module stays learner-free
+        X = X_Train.values.astype(float)
+        y = y_Train.values.astype(float)
+        n = len(X)
+        X_cand = X_Candidate.values.astype(float)
+        unique = sorted(set(int(i) for i in candidate_ilocs))
+        Xq = X_cand[unique]
+        at = [unique.index(int(i)) for i in candidate_ilocs]
+        info = {"y_sd": float(np.std(y))}
+        oob0 = Model.oob_prediction() if (self.proxy_eval != "test" or self.proxy_label == "impute") else None
+
+        if self.proxy_label == "true":
+            Yq = df_Candidate["Y"].values[unique].astype(float)[:, None]
+        elif self.proxy_label == "boot":
+            trees = self._boot_rng.choice(len(Model.model.estimators_), self.boot_draws, replace=False)
+            Yq = np.column_stack([Model.model.estimators_[b].predict(Xq) for b in trees])
+            info.update(boot_trees=np.asarray(trees, dtype=float), boot_mean_by_arm=Yq.mean(axis=1)[at],
+                        boot_sd_by_arm=Yq.std(axis=1)[at])
+        else:
+            yhat = Model.predict(Xq)
+            if self.proxy_label == "plugin":
+                Yq = yhat[:, None]
+            else:
+                if self._feature_center is None:
+                    X_all = np.vstack([X, X_cand])
+                    sd = X_all.std(axis=0)
+                    self._feature_center, self._feature_scale = X_all.mean(axis=0), np.where(sd > 0, sd, 1.0)
+                ok = np.isfinite(oob0)
+                Z = (X[ok] - self._feature_center) / self._feature_scale
+                Zq = (Xq - self._feature_center) / self._feature_scale
+                r2 = ((y - oob0) ** 2)[ok]
+                m = min(self.impute_neighbors, int(ok.sum()))
+                if m > 0:
+                    nearest = np.argpartition(cdist(Zq, Z), m - 1, axis=1)[:, :m]
+                    s2 = r2[nearest].mean(axis=1)
+                else:
+                    s2 = np.zeros(len(unique))
+                z = self._impute_rng.standard_normal(self.impute_draws)
+                Yq = yhat[:, None] + np.sqrt(s2)[:, None] * z[None, :]
+                info.update(impute_yhat_by_arm=yhat[at], impute_s2_by_arm=s2[at])
+
+        if self.proxy_eval == "test":
+            before = float(current_rmse)
+            if not np.isfinite(before):
+                raise ValueError("proxy_eval='test' needs this round's test RMSE as current_rmse")
+            after_u = np.array([np.mean([label_eval(Xq[j], [Yq[j, b]]) for b in range(Yq.shape[1])])
+                                for j in range(len(unique))])
+            d_u = before - after_u
+            info.update(proxy_before=before, proxy_after_by_arm=after_u[at])
+            return d_u[at], info
+
+        if self.proxy_eval == "rand":
+            rows = X_Train.index.get_indexer(list(self._eval_points))
+            if (rows < 0).any():
+                raise ValueError("evaluation points missing from the labelled set")
+        else:
+            rows = np.arange(n)
+        wts = (np.array([self._iw_weight[i] for i in X_Train.index], dtype=float)[rows]
+               if self.proxy_eval == "iw" else np.ones(len(rows)))
+
+        def err(pred, mask):
+            e2 = (y[rows] - pred[rows]) ** 2
+            return float(np.sqrt(np.sum(wts[mask] * e2[mask]) / np.sum(wts[mask]))) if mask.any() else np.nan
+        ok0 = np.isfinite(oob0[rows])
+        before = err(oob0, ok0)
+        d_u, after_u = np.zeros(len(unique)), np.zeros(len(unique))
+        for j in range(len(unique)):
+            dd, aa = [], []
+            for b in range(Yq.shape[1]):
+                f = Model.new_fit(np.vstack([X, Xq[j]]), np.append(y, Yq[j, b]))
+                p = oob(f, n + 1)[:n]
+                mask = ok0 & np.isfinite(p[rows])
+                aa.append(err(p, mask))
+                dd.append(err(oob0, mask) - aa[-1])
+            d_u[j], after_u[j] = np.mean(dd), np.mean(aa)
+        info.update(proxy_before=before, proxy_after_by_arm=after_u[at], oob_missing=int((~ok0).sum()))
+        return d_u[at], info
+
     ### Reward from the error observed this round ###
     def _form_reward(self, current_rmse):
         if self.reward_form == "drop":
@@ -576,7 +683,8 @@ class WiGS_MAB_Selector:
                Model=None, 
                df_Train: pd.DataFrame = None,
                current_rmse: float = None,
-               same_state_eval=None) -> dict:
+               same_state_eval=None,
+               label_eval=None) -> dict:
         """
         Selects a point by first choosing a weight `w_x` via the MAB algorithm.
 
@@ -736,10 +844,20 @@ class WiGS_MAB_Selector:
                 self._credit(k, r)
             extra.update(same_state_rmse_by_arm=e_next, same_state_d=d)
         elif self.reward_form in _PROXY_FORMS:
+            forest = getattr(Model, "is_forest", False)
             lam = getattr(Model, "regularization", None)
-            if lam is None:
-                raise ValueError("same_state_proxy needs a ridge learner exposing `regularization`")
-            if self.proxy_label == "full" and not full_round:
+            if lam is None and not forest:
+                raise ValueError("same_state_proxy needs a ridge learner exposing `regularization` or a forest")
+            if self.proxy_eval == "test" and not forest:
+                raise ValueError("proxy_eval='test' is implemented for the forest learner only")
+            if forest:
+                if self.proxy_label == "full":
+                    raise ValueError("proxy_label='full' is not implemented for the forest learner")
+                d, info = self._proxy_drops_forest(X_Train, y_Train, X_Candidate, df_Candidate, candidate_ilocs,
+                                                   Model, current_rmse, label_eval)
+                for k, r in enumerate(standardize(d)):
+                    self._credit(k, r)
+            elif self.proxy_label == "full" and not full_round:
                 # Between full-label rounds nothing is scored or credited.
                 d = np.full(len(self.arms), np.nan)
                 info = {"proxy_before": np.nan, "proxy_after_by_arm": np.full(len(self.arms), np.nan)}

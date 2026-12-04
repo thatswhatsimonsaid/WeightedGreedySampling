@@ -83,3 +83,7 @@ Results/heldout/raw/
 # Proxy tests v5 per-run pickles; the SMOKE_/SUMMARY_ tables beside them stay
 # tracked.
 Results/proxy_v5/raw/
+
+# Nonlinear-learner and block-reward per-run pickles; SMOKE.md and the
+# verification log beside them stay tracked.
+Results/nonlinear_block/raw/

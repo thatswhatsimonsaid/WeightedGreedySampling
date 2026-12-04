@@ -34,6 +34,7 @@ class RandomArmSelector:
     def __init__(self,
                  mab_arms: list = None,
                  Seed: int = None,
+                 query_eps: float = 0.0,
                  **kwargs):
         """
         Initializes the RandomArmSelector.
@@ -44,6 +45,12 @@ class RandomArmSelector:
             Seed (int, optional): Seed for the arm draws. A dedicated Generator
                 is used so the draws never perturb the global RNG stream that
                 the train/candidate/test split consumes.
+            query_eps (float, optional): 0 (default) queries the drawn arm's
+                candidate every round. Above 0, with that probability a round
+                queries a uniform draw from the pool instead (a generator seeded
+                by Seed + 600000, as WiGS_MAB_Selector's query_mode="eps"); the
+                state log then records `eps_round` and `queried`. Used for the
+                block-reward baseline (RunNonlinearBlock.py).
             **kwargs: Accepts and ignores additional keyword arguments for consistency.
         """
 
@@ -52,6 +59,9 @@ class RandomArmSelector:
 
         ## Dedicated stream: offset so it is not correlated with the split draw ##
         self.rng = np.random.default_rng(None if Seed is None else Seed + 100_000)
+        self.query_eps = float(query_eps)
+        self._query_rng = (np.random.default_rng(None if Seed is None else Seed + 600_000)
+                           if self.query_eps > 0 else None)
 
         # State variables (mirrors the bandit; used for logging only) #
         self.arm_counts = np.zeros(len(self.arms))
@@ -127,6 +137,12 @@ class RandomArmSelector:
             final_scores = score_matrix.min(axis=1)
             candidate_ilocs.append(np.argmax(final_scores))
         best_candidate_iloc = candidate_ilocs[arm_to_pull]
+        eps_state = {}
+        if self.query_eps > 0:
+            eps_round = bool(self._query_rng.random() < self.query_eps)
+            if eps_round:
+                best_candidate_iloc = int(self._query_rng.integers(len(df_Candidate)))
+            eps_state = {"eps_round": eps_round, "queried": float(df_Candidate.index[best_candidate_iloc])}
 
         ## Log state ##
         self.state_history.append({
@@ -141,6 +157,7 @@ class RandomArmSelector:
             "bonus": np.full(len(self.arms), np.nan),
             "sigma_hat": np.nan,
             "candidates_by_arm": [df_Candidate.index[i] for i in candidate_ilocs],
+            **eps_state,
         })
         self.iteration += 1
 

@@ -40,6 +40,8 @@ from utils.Selector.QBCSelector import QBCSelector
 from utils.Selector.UncertaintySamplingSelector import UncertaintySamplingSelector
 
 from utils.GRFPControls.RandomArmSelector import RandomArmSelector
+from utils.GRFPControls.ForestPredictor import ForestPredictor
+from utils.GRFPControls.BlockMAB import BlockMABSelector
 from utils.GRFPControls.ControlProtocol import (
     ControlTrainCandidateSplit,
     PaperTrainCandidateSplit,
@@ -48,13 +50,16 @@ from utils.GRFPControls.ControlProtocol import (
 )
 
 ### Registry ###
-_MODELS = {"RidgeRegressionPredictor": RidgeRegressionPredictor}
+_MODELS = {"RidgeRegressionPredictor": RidgeRegressionPredictor,
+           # Nonlinear-learner test only (RunNonlinearBlock.py); takes the run's seed.
+           "ForestPredictor": ForestPredictor}
 _SELECTORS = {
     "GreedySamplingSelector": GreedySamplingSelector,
     "PassiveLearningSelector": PassiveLearningSelector,
     "WeightedGreedySamplingSelector": WeightedGreedySamplingSelector,
     "WiGS_MAB_Selector": WiGS_MAB_Selector,
     "RandomArmSelector": RandomArmSelector,
+    "BlockMABSelector": BlockMABSelector,
     "EGALSelector": EGALSelector,
     "EMCMSelector": EMCMSelector,
     "QBCSelector": QBCSelector,
@@ -140,6 +145,11 @@ def RunControlIteration(DataFileInput,
         selector_params (dict, optional): Extra selector kwargs.
         CandidateProportion (float): Paper's value is 0.99.
         ModelType (str): Paper's value is RidgeRegressionPredictor.
+            "ForestPredictor" (GRFPControls/ForestPredictor.py, random_state =
+            Seed) is the nonlinear-learner test's; with it, the oracle
+            refits of a round (the selector's same-state evaluation and
+            LogSameStateOracle) share one fit per candidate, which with a
+            deterministic learner gives the same values.
         regularization (float): Paper's value is 0.01.
         MaxIterations (int, optional): Cap on rounds. None = run the pool to
             exhaustion, which is the paper's budget.
@@ -240,7 +250,7 @@ def RunControlIteration(DataFileInput,
 
     ### Initialize Model ###
     ModelClass = _MODELS[ModelType]
-    model_cfg = {"regularization": regularization}
+    model_cfg = {"regularization": regularization, "Seed": Seed}
     model_init_args = {k: v for k, v in model_cfg.items()
                        if k in inspect.signature(ModelClass.__init__).parameters}
     predictor_model = ModelClass(**model_init_args)
@@ -274,18 +284,38 @@ def RunControlIteration(DataFileInput,
         if path == "selector" and AssertNoTestAccess:
             raise RuntimeError("the selector's path read the test set (AssertNoTestAccess)")
 
-    def same_state_eval_for(df_Train, df_Candidate, path="selector"):
+    def same_state_eval_for(df_Train, df_Candidate, path="selector", cache=None):
         """ORACLE: test RMSE after adding each candidate, with its pool label, to the labelled set."""
         def evaluate(index_labels):
             count_test_read(path, len(index_labels))
             rmse = []
             for idx in index_labels:
+                if cache is not None and idx in cache:
+                    rmse.append(cache[idx])
+                    continue
                 X_df, y_series = get_features_and_target(
                     df=pd.concat([df_Train, df_Candidate.loc[[idx]]]), target_column_name="Y")
                 m = ModelClass(**model_init_args)
                 m.fit(X_train_df=X_df, y_train_series=y_series)
                 rmse.append(ControlTestSetError(InputModel=m, df_Test=df_Test)["RMSE"])
+                if cache is not None:
+                    cache[idx] = rmse[-1]
             return rmse
+        return evaluate
+
+    def label_eval_for(df_Train):
+        """ORACLE: test RMSE after adding points with given features and labels (not pool labels) to the labelled set."""
+        X_tr, y_tr = get_features_and_target(df=df_Train, target_column_name="Y")
+
+        def evaluate(X_new, y_new):
+            X_new = np.atleast_2d(np.asarray(X_new, dtype=float))
+            count_test_read("selector", 1)
+            X_df = pd.concat([X_tr, pd.DataFrame(X_new, columns=X_tr.columns)], ignore_index=True)
+            y_series = pd.concat([y_tr, pd.Series(np.asarray(y_new, dtype=float).ravel(), name=y_tr.name)],
+                                 ignore_index=True)
+            m = ModelClass(**model_init_args)
+            m.fit(X_train_df=X_df, y_train_series=y_series)
+            return ControlTestSetError(InputModel=m, df_Test=df_Test)["RMSE"]
         return evaluate
 
     ### Logs ###
@@ -365,8 +395,11 @@ def RunControlIteration(DataFileInput,
 
         ## 6. Sampling ##
         select_kwargs = {}
+        round_cache = None if ModelType == "RidgeRegressionPredictor" else {}
         if getattr(selector_model, "needs_same_state_eval", False):
-            select_kwargs["same_state_eval"] = same_state_eval_for(df_Train, df_Candidate)
+            select_kwargs["same_state_eval"] = same_state_eval_for(df_Train, df_Candidate, cache=round_cache)
+        if getattr(selector_model, "needs_label_eval", False):
+            select_kwargs["label_eval"] = label_eval_for(df_Train)
         SelectorFuncOutput = selector_model.select(df_Candidate=df_Candidate,
                                                    df_Train=df_Train,
                                                    Model=predictor_model,
@@ -376,8 +409,8 @@ def RunControlIteration(DataFileInput,
         ## 6b. ORACLE logging after the choice (off by default) ##
         if LogSameStateOracle:
             state = selector_model.state_history[-1]
-            e_next = np.asarray(same_state_eval_for(df_Train, df_Candidate, "oracle_log")(state["candidates_by_arm"]),
-                                dtype=float)
+            e_next = np.asarray(same_state_eval_for(df_Train, df_Candidate, "oracle_log", round_cache)(
+                state["candidates_by_arm"]), dtype=float)
             state["oracle_rmse_by_arm"] = e_next
             state["oracle_d"] = both['test']['RMSE'] - e_next
 
